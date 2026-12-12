@@ -109,7 +109,7 @@ $notices = @(
     '== VST 3 SDK (crossfade-vsthost.exe) ==',
     'VST is a registered trademark of Steinberg Media Technologies GmbH.',
     '',
-    (Get-Content -Raw (Join-Path $root 'vsthost\vst3sdk\pluginterfaces\LICENSE.txt'))
+    (Get-Content -Raw -Encoding utf8 (Join-Path $root 'vsthost\vst3sdk\pluginterfaces\LICENSE.txt'))
 )
 Set-Content -Path (Join-Path $stage 'THIRD-PARTY-NOTICES.txt') -Value $notices -Encoding utf8
 
