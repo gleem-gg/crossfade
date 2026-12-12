@@ -510,7 +510,7 @@ impl FxManager {
             if s.slot.pid == 0 && s.slot.alive.get() {
                 // Still waiting for its predecessor to exit: it will load
                 // the new set right away.
-                s.runtime = entries.iter().map(|e| VstRuntime::loading(e.cfg_id)).collect();
+                s.runtime = rack::loading_runtime(&entries);
                 s.plugins = entries;
                 return true;
             }
@@ -557,7 +557,7 @@ impl FxManager {
         }
         self.kill_vst(id);
         self.spawn_seq += 1;
-        let runtime = entries.iter().map(|e| VstRuntime::loading(e.cfg_id)).collect();
+        let runtime = rack::loading_runtime(&entries);
         self.vsts.insert(
             id,
             VstSlot {
