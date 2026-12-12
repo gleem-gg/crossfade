@@ -96,8 +96,13 @@ impl Matrix {
             .menu_model(add_menu)
             .halign(gtk::Align::Start)
             .build();
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        card.add_css_class("card");
+        card.add_css_class("matrix-card");
+        card.set_halign(gtk::Align::Start);
+        card.append(&grid);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 16);
-        content.append(&grid);
+        content.append(&card);
         content.append(&add_channel);
         let root = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Automatic)
@@ -209,17 +214,16 @@ impl Matrix {
             self.grid.attach(&head, col as i32 + 1, 0, 1, 1);
         }
         if cfg.mixes.len() < MAX_MIXES {
+            let add_content = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            add_content.set_valign(gtk::Align::Center);
+            add_content.append(&gtk::Image::from_icon_name("list-add-symbolic"));
+            add_content.append(&gtk::Label::new(Some("Add Mix")));
             let add = gtk::Button::builder()
-                .child(
-                    &adw::ButtonContent::builder()
-                        .icon_name("list-add-symbolic")
-                        .label("Add Mix")
-                        .build(),
-                )
+                .child(&add_content)
                 .action_name("win.add-mix")
-                .valign(gtk::Align::Center)
+                .tooltip_text("Add a Mix")
+                .css_classes(["dashed-add"])
                 .build();
-            add.add_css_class("flat");
             self.grid.attach(&add, cfg.mixes.len() as i32 + 1, 0, 1, 1);
         }
 
@@ -309,7 +313,13 @@ impl Matrix {
         }
 
         // ---- Master row ----
-        let master_row = cfg.channels.len() as i32 + 1;
+        // A line sets the master row apart from the channels.
+        let separator = gtk::Separator::new(gtk::Orientation::Horizontal);
+        separator.set_margin_top(4);
+        separator.set_margin_bottom(4);
+        self.grid
+            .attach(&separator, 0, cfg.channels.len() as i32 + 1, cfg.mixes.len() as i32 + 1, 1);
+        let master_row = cfg.channels.len() as i32 + 2;
         let title = gtk::Label::builder().label("Master").xalign(0.0).build();
         title.add_css_class("heading");
         let subtitle = gtk::Label::builder()

@@ -64,6 +64,21 @@ const CSS: &str = r#"
 .mix-list row {
     padding: 6px 4px;
 }
+/* "Add …" placeholders (Add Channel card, Add Mix): a dashed outline. */
+button.dashed-add,
+menubutton.dashed-add > button {
+    background: none;
+    border: 1px dashed alpha(currentColor, 0.35);
+    border-radius: 12px;
+    box-shadow: none;
+}
+button.dashed-add:hover,
+menubutton.dashed-add > button:hover {
+    background-color: alpha(currentColor, 0.05);
+}
+.mix-hint {
+    padding: 12px;
+}
 .mix-swatch {
     padding: 2px;
     min-width: 0;
@@ -87,6 +102,13 @@ const CSS: &str = r#"
 .mix-header {
     padding: 12px 18px;
 }
+/* Matrix mode: the "Routing" title sits on the page, not in a card. */
+.mix-header.routing {
+    padding: 6px 0;
+}
+.matrix-card {
+    padding: 12px;
+}
 .mix-header .mix-accent {
     min-width: 4px;
     border-radius: 2px;
@@ -101,6 +123,10 @@ const CSS: &str = r#"
     background-color: transparent;
     outline: 1px dashed alpha(currentColor, 0.25);
     outline-offset: -1px;
+}
+.matrix-cell.muted scale {
+    filter: grayscale(1);
+    opacity: 0.6;
 }
 .matrix-head {
     padding: 8px 10px;

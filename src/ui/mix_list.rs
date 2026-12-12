@@ -92,8 +92,23 @@ impl MixList {
                     .build(),
             )
             .action_name("win.add-mix")
-            .margin_start(12)
-            .margin_end(12)
+            .margin_start(6)
+            .margin_end(6)
+            .margin_top(6)
+            .css_classes(["dashed-add"])
+            .build();
+        // The list and its "Add Mix…" placeholder scroll together; the hint
+        // stays at the bottom of the sidebar, below a separator.
+        let items = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        items.set_margin_start(6);
+        items.set_margin_end(6);
+        items.set_margin_bottom(6);
+        items.append(&list);
+        items.append(&add_button);
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&items)
             .build();
         let hint = gtk::Label::builder()
             .label(
@@ -101,30 +116,25 @@ impl MixList {
                  Use a mix’s menu to rename it, change its color or remove it.",
             )
             .wrap(true)
-            .max_width_chars(34)
+            .max_width_chars(30)
             .xalign(0.0)
-            .margin_start(12)
-            .margin_end(12)
-            .margin_bottom(12)
+            .hexpand(true)
             .build();
         hint.add_css_class("caption");
         hint.add_css_class("dim-label");
-        let scroller = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vexpand(true)
-            .child(&list)
-            .build();
-        let heading = super::heading_label("Mixes");
-        heading.set_margin_start(12);
+        let info = gtk::Image::from_icon_name("help-about-symbolic");
+        info.add_css_class("dim-label");
+        info.set_valign(gtk::Align::Start);
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        footer.add_css_class("mix-hint");
+        footer.append(&info);
+        footer.append(&hint);
         let root = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(8)
-            .width_request(280)
             .build();
-        root.append(&heading);
         root.append(&scroller);
-        root.append(&add_button);
-        root.append(&hint);
+        root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        root.append(&footer);
 
         let on_focus: FocusSlot = Rc::default();
         let guard = Rc::new(Cell::new(false));
@@ -344,19 +354,22 @@ impl MixHeader {
         view.add(
             adw::Toggle::builder()
                 .name("faders")
+                .icon_name("faders-symbolic")
                 .label("Faders")
-                .tooltip("Faders")
+                .tooltip("One Mix’s Faders")
                 .build(),
         );
         view.add(
             adw::Toggle::builder()
                 .name("matrix")
+                .icon_name("view-grid-symbolic")
                 .label("Matrix")
-                .tooltip("Routing Matrix")
+                .tooltip("Every Channel in Every Mix")
                 .build(),
         );
         view.set_valign(gtk::Align::Center);
-        view.set_size_request(180, -1);
+        // Room for both icons and labels; the titles ellipsize instead.
+        view.set_size_request(250, -1);
 
         let root = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
@@ -442,6 +455,8 @@ impl MixHeader {
 
     /// Matrix mode: a title for the whole routing table instead of one mix.
     pub fn show_routing(&self) {
+        self.root.remove_css_class("card");
+        self.root.add_css_class("routing");
         self.accent.set_visible(false);
         self.master_slot.set_visible_child_name("none");
         self.title.set_text("Routing");
@@ -455,6 +470,8 @@ impl MixHeader {
         let Some(mix) = cfg.mix(cfg.ui.focus_mix) else {
             return;
         };
+        self.root.add_css_class("card");
+        self.root.remove_css_class("routing");
         self.accent.set_visible(true);
         self.master_slot.set_visible_child_name("master");
         let old = self.mix.replace(mix.id);

@@ -73,6 +73,9 @@ struct App {
     /// Strips or matrix.
     content: gtk::Stack,
     strips_scroller: gtk::ScrolledWindow,
+    /// Advanced view's mixes sidebar and its toggle (Matrix mode).
+    mix_split: adw::OverlaySplitView,
+    mix_sidebar_toggle: gtk::ToggleButton,
     /// Output devices on the server, for the mix dialog.
     sink_items: RefCell<SinkItems>,
     stack: gtk::Stack,
@@ -151,8 +154,7 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
         .tooltip_text("Add a channel")
         .width_request(super::channel_strip::STRIP_WIDTH)
         .build();
-    add_button.add_css_class("card");
-    add_button.add_css_class("flat");
+    add_button.add_css_class("dashed-add");
 
     let strip_size_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
     strip_size_group.add_widget(&add_button);
@@ -190,11 +192,7 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
         .hexpand(true)
         .child(&mixer)
         .build();
-    mix_list.root.set_margin_top(12);
-    mix_list.root.set_margin_start(12);
-    let mixer_page = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    mixer_page.append(&mix_list.root);
-    mixer_page.append(&clamp);
+    let mixer_page = clamp;
 
     // ---- Status pages ----------------------------------------------------------
     let spinner = adw::Spinner::new();
@@ -281,8 +279,41 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
     toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&toasts));
 
-    let split = adw::OverlaySplitView::builder()
+    // Advanced view's mixes: a sidebar with its own header bar. Shown with
+    // the faders; in Matrix mode it hides behind a toggle (`apply_view`).
+    let add_mix_button = gtk::Button::builder()
+        .icon_name("list-add-symbolic")
+        .action_name("win.add-mix")
+        .tooltip_text("Add Mix")
+        .build();
+    let mix_sidebar_header = adw::HeaderBar::builder()
+        .title_widget(&adw::WindowTitle::new("Mixes", ""))
+        .build();
+    mix_sidebar_header.pack_start(&add_mix_button);
+    let mix_sidebar = adw::ToolbarView::new();
+    mix_sidebar.add_top_bar(&mix_sidebar_header);
+    mix_sidebar.set_content(Some(&mix_list.root));
+    let mix_split = adw::OverlaySplitView::builder()
+        .sidebar(&mix_sidebar)
         .content(&toolbar)
+        .show_sidebar(false)
+        .min_sidebar_width(260.0)
+        .max_sidebar_width(300.0)
+        .build();
+    let mix_sidebar_toggle = gtk::ToggleButton::builder()
+        .icon_name("sidebar-show-symbolic")
+        .tooltip_text("Show Mixes")
+        .visible(false)
+        .build();
+    header.pack_start(&mix_sidebar_toggle);
+    mix_sidebar_toggle
+        .bind_property("active", &mix_split, "show-sidebar")
+        .bidirectional()
+        .sync_create()
+        .build();
+
+    let split = adw::OverlaySplitView::builder()
+        .content(&mix_split)
         .sidebar(&sidebar.root)
         .sidebar_position(gtk::PackType::End)
         .show_sidebar(false)
@@ -324,6 +355,8 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
         ],
         content,
         strips_scroller,
+        mix_split,
+        mix_sidebar_toggle,
         sink_items: RefCell::new(vec![("System Default".to_string(), None)]),
         stack,
         error_page,
@@ -1286,7 +1319,10 @@ fn apply_view(app: &Rc<App>) {
     } else {
         gtk::PolicyType::Never
     });
-    app.mix_list.root.set_visible(advanced);
+    // The mixes sidebar goes with the faders; Matrix mode shows every mix
+    // already, so the sidebar hides behind its header toggle there.
+    app.mix_split.set_show_sidebar(advanced && !matrix);
+    app.mix_sidebar_toggle.set_visible(matrix);
     app.mix_header.root.set_visible(advanced);
     app.content
         .set_visible_child_name(if matrix { "matrix" } else { "strips" });

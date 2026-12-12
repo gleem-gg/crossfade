@@ -5,5 +5,6 @@
        (including symbolic recoloring). -->
   <gresource prefix="/gg/gleem/Crossfade/icons/scalable/actions">
     <file alias="sound-wave-symbolic.svg">icons/sound-wave-symbolic.svg</file>
+    <file alias="faders-symbolic.svg">icons/faders-symbolic.svg</file>
   </gresource>
 </gresources>
