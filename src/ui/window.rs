@@ -30,6 +30,8 @@ use super::preferences;
 use super::setup;
 use super::sidebar::Sidebar;
 use super::tray;
+#[cfg(target_os = "linux")]
+use super::wave_watchdog;
 use super::wave_xlr;
 
 /// An armed "Learn MIDI" dialog waiting for the next hardware event.
@@ -257,6 +259,11 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
     menu_settings.append(Some("Wave XLR…"), Some("win.wave-xlr"));
     menu_settings.append(Some("MIDI Controllers…"), Some("win.midi"));
     menu_settings.append(Some("Add Mix…"), Some("win.add-mix"));
+    #[cfg(target_os = "linux")]
+    menu_settings.append(
+        Some("Restart Stuck Wave Automatically"),
+        Some("win.wave-auto-restart"),
+    );
     menu_settings.append(Some("Start at Login"), Some("win.autostart"));
     menu.append_section(None, &menu_settings);
     let menu_general = gio::Menu::new();
@@ -468,6 +475,8 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
     rebuild_strips(&app);
     rebuild_mix_views(&app);
     app.manager.connect_server();
+    #[cfg(target_os = "linux")]
+    start_wave_watchdog(&app);
     window
 }
 
@@ -2235,6 +2244,33 @@ fn enforce_xlr_volume(
     }
 }
 
+/// Watch connected Elgato Waves for a firmware wedge and restart them (see
+/// `crate::wave`).
+#[cfg(target_os = "linux")]
+fn start_wave_watchdog(app: &Rc<App>) {
+    let after_restart: Rc<dyn Fn()> = {
+        let app = Rc::downgrade(app);
+        Rc::new(move || {
+            let Some(app) = app.upgrade() else {
+                return;
+            };
+            // A wedge that hung the audio server can leave the connection
+            // failed; the Retry button's job, done for the user.
+            if app.stack.visible_child_name().as_deref() == Some("error") {
+                app.stack.set_visible_child_name("connecting");
+                app.manager.connect_server();
+            }
+        })
+    };
+    wave_watchdog::start(wave_watchdog::WatchdogDeps {
+        config: app.config.clone(),
+        manager: app.manager.clone(),
+        window: app.window.clone(),
+        toasts: app.toasts.clone(),
+        after_restart,
+    });
+}
+
 // ---- Window actions -------------------------------------------------------------
 
 fn wire_actions(app: &Rc<App>, window: &adw::ApplicationWindow) {
@@ -2333,6 +2369,26 @@ fn wire_actions(app: &Rc<App>, window: &adw::ApplicationWindow) {
         });
     }
     window.add_action(&channel_settings);
+
+    #[cfg(target_os = "linux")]
+    {
+        let wave_restart = gio::SimpleAction::new_stateful(
+            "wave-auto-restart",
+            None,
+            &app.config.borrow().wave_auto_restart.to_variant(),
+        );
+        let app = app.clone();
+        wave_restart.connect_activate(move |action, _| {
+            let enable = !action
+                .state()
+                .and_then(|s| s.get::<bool>())
+                .unwrap_or(false);
+            action.set_state(&enable.to_variant());
+            app.config.borrow_mut().wave_auto_restart = enable;
+            schedule_save(&app);
+        });
+        window.add_action(&wave_restart);
+    }
 
     #[cfg(target_os = "linux")]
     {
