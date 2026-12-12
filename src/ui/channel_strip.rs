@@ -105,7 +105,7 @@ fn fader(mix: MixId) -> gtk::Scale {
 
 /// Icon of a mix's mute button in Simple view.
 fn mix_mute_icon(cfg: &Config, mix: MixId) -> &'static str {
-    cfg.mix(mix).map_or("audio-volume-muted-symbolic", super::mix_icon)
+    cfg.mix(mix).map_or("audio-volume-muted-symbolic", super::mix_mute_icon)
 }
 
 /// One row of the fader block. Homogeneous, so every row splits the strip

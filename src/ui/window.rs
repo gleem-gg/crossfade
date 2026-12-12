@@ -72,6 +72,7 @@ struct App {
     simple_only: Vec<gtk::Widget>,
     /// Strips or matrix.
     content: gtk::Stack,
+    strips_scroller: gtk::ScrolledWindow,
     /// Output devices on the server, for the mix dialog.
     sink_items: RefCell<SinkItems>,
     stack: gtk::Stack,
@@ -126,10 +127,11 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
     // Strips keep a fixed width; the row scrolls instead of stretching.
     let strips_box = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     strips_box.set_halign(gtk::Align::Start);
-    // Vertical scrolling only kicks in for Advanced view's long send lists.
+    // Simple view never scrolls vertically, so the window keeps room for
+    // whole strips; Advanced view's send lists can (see `apply_view`).
     let strips_scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Automatic)
-        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .vscrollbar_policy(gtk::PolicyType::Never)
         .child(&strips_box)
         .vexpand(true)
         .build();
@@ -321,6 +323,7 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
             outputs_heading.upcast(),
         ],
         content,
+        strips_scroller,
         sink_items: RefCell::new(vec![("System Default".to_string(), None)]),
         stack,
         error_page,
@@ -1274,6 +1277,11 @@ fn apply_view(app: &Rc<App>) {
         w.set_visible(!advanced);
     }
     app.outputs.root.set_visible(!advanced);
+    app.strips_scroller.set_vscrollbar_policy(if advanced {
+        gtk::PolicyType::Automatic
+    } else {
+        gtk::PolicyType::Never
+    });
     app.mix_list.root.set_visible(advanced);
     app.mix_header.root.set_visible(advanced);
     app.content

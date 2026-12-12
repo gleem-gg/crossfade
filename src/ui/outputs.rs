@@ -236,7 +236,7 @@ impl OutputsPanel {
 
         let level = meter_pair();
         let scale = master_scale(id, &format!("{} master volume", mix.name));
-        let mute = mute_button(mix_icon(mix), &format!("Mute the {}", mix.name));
+        let mute = mute_button(super::mix_mute_icon(mix), &format!("Mute the {}", mix.name));
         let meters = gtk::Box::new(gtk::Orientation::Vertical, 6);
         meters.set_hexpand(true);
         meters.set_valign(gtk::Align::Center);

@@ -175,10 +175,20 @@ pub fn mix_icon(mix: &crate::config::MixConfig) -> &'static str {
     use crate::audio::MixId;
     match mix.id {
         MixId::MONITOR => "audio-headphones-symbolic",
-        MixId::STREAM => "media-record-symbolic",
+        MixId::STREAM => "audio-input-microphone-symbolic",
         MixId::VOD if !mix.is_output() => "camera-video-symbolic",
         _ if mix.is_output() => "audio-speakers-symbolic",
         _ => "audio-input-microphone-symbolic",
+    }
+}
+
+/// Icon of a mix's mute buttons: the Stream mix keeps its "on air" record
+/// dot, every other mix its own icon.
+pub fn mix_mute_icon(mix: &crate::config::MixConfig) -> &'static str {
+    if mix.id == crate::audio::MixId::STREAM {
+        "media-record-symbolic"
+    } else {
+        mix_icon(mix)
     }
 }
 
