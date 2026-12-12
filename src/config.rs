@@ -514,6 +514,15 @@ pub struct UiConfig {
     pub focus_mix: MixId,
     /// Advanced view shows the routing matrix instead of the faders.
     pub matrix: bool,
+    /// Matrix mode shows the mixes sidebar (it hides behind a toggle there).
+    pub matrix_mixes: bool,
+    /// The devices panel is open.
+    pub show_devices: bool,
+    /// The window's size when not maximized, and whether it is maximized;
+    /// saved when the window closes and when the app quits.
+    pub window_width: i32,
+    pub window_height: i32,
+    pub maximized: bool,
 }
 
 impl Default for UiConfig {
@@ -522,6 +531,11 @@ impl Default for UiConfig {
             advanced: false,
             focus_mix: MixId::STREAM,
             matrix: false,
+            matrix_mixes: false,
+            show_devices: false,
+            window_width: 1280,
+            window_height: 720,
+            maximized: false,
         }
     }
 }

@@ -76,6 +76,8 @@ struct App {
     /// Advanced view's mixes sidebar and its toggle (Matrix mode).
     mix_split: adw::OverlaySplitView,
     mix_sidebar_toggle: gtk::ToggleButton,
+    /// The devices panel beside everything else.
+    split: adw::OverlaySplitView,
     /// Output devices on the server, for the mix dialog.
     sink_items: RefCell<SinkItems>,
     stack: gtk::Stack,
@@ -266,9 +268,11 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
         .build();
     header.pack_end(&menu_button);
 
+    // Its state is the devices panel's (bound below), restored from the config.
     let sidebar_toggle = gtk::ToggleButton::builder()
         .icon_name("sidebar-show-right-symbolic")
         .tooltip_text("Show Devices")
+        .active(config.borrow().ui.show_devices)
         .build();
     header.pack_end(&sidebar_toggle);
 
@@ -312,11 +316,17 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
         .sync_create()
         .build();
 
+    // The devices panel has its own header bar, which carries the window
+    // buttons while the panel covers the end of the main header bar.
+    let devices = adw::ToolbarView::new();
+    // No title: it wouldn't fit beside the window buttons in a narrow panel,
+    // and the panel's groups say what it holds.
+    devices.add_top_bar(&adw::HeaderBar::builder().show_title(false).build());
+    devices.set_content(Some(&sidebar.root));
     let split = adw::OverlaySplitView::builder()
         .content(&mix_split)
-        .sidebar(&sidebar.root)
+        .sidebar(&devices)
         .sidebar_position(gtk::PackType::End)
-        .show_sidebar(false)
         .max_sidebar_width(320.0)
         .build();
     sidebar_toggle
@@ -328,8 +338,9 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
     let window = adw::ApplicationWindow::builder()
         .application(application)
         .title("Gleem Crossfade")
-        .default_width(1280)
-        .default_height(720)
+        .default_width(config.borrow().ui.window_width.max(360))
+        .default_height(config.borrow().ui.window_height.max(294))
+        .maximized(config.borrow().ui.maximized)
         .content(&split)
         .build();
 
@@ -357,6 +368,7 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
         strips_scroller,
         mix_split,
         mix_sidebar_toggle,
+        split: split.clone(),
         sink_items: RefCell::new(vec![("System Default".to_string(), None)]),
         stack,
         error_page,
@@ -1320,8 +1332,10 @@ fn apply_view(app: &Rc<App>) {
         gtk::PolicyType::Never
     });
     // The mixes sidebar goes with the faders; Matrix mode shows every mix
-    // already, so the sidebar hides behind its header toggle there.
-    app.mix_split.set_show_sidebar(advanced && !matrix);
+    // already, so the sidebar hides behind its header toggle there (open if
+    // it was open when Matrix mode was last left).
+    app.mix_split
+        .set_show_sidebar(advanced && (!matrix || cfg.ui.matrix_mixes));
     app.mix_sidebar_toggle.set_visible(matrix);
     app.mix_header.root.set_visible(advanced);
     app.content
@@ -1381,12 +1395,36 @@ fn sync_values(app: &Rc<App>) {
     app.mix_header.load_config(&cfg);
 }
 
+/// Matrix mode keeps its own mixes-sidebar state: note it before leaving
+/// (or saving) Matrix mode, since the faders always show the sidebar.
+fn note_matrix_sidebar(app: &App, cfg: &mut Config) {
+    if cfg.ui.advanced && cfg.ui.matrix {
+        cfg.ui.matrix_mixes = app.mix_split.shows_sidebar();
+    }
+}
+
+/// The window's size and panels, saved when it closes and when the app quits.
+fn remember_window(app: &App, window: &adw::ApplicationWindow) {
+    let mut cfg = app.config.borrow_mut();
+    note_matrix_sidebar(app, &mut cfg);
+    cfg.ui.show_devices = app.split.shows_sidebar();
+    cfg.ui.maximized = window.is_maximized();
+    // GTK keeps the default size at the window's unmaximized size as the
+    // user resizes it.
+    let (width, height) = window.default_size();
+    if width > 0 && height > 0 {
+        cfg.ui.window_width = width;
+        cfg.ui.window_height = height;
+    }
+}
+
 fn set_advanced(app: &Rc<App>, advanced: bool) {
     {
         let mut cfg = app.config.borrow_mut();
         if cfg.ui.advanced == advanced {
             return;
         }
+        note_matrix_sidebar(app, &mut cfg);
         cfg.ui.advanced = advanced;
     }
     app.view_toggle
@@ -1405,6 +1443,7 @@ fn set_focus(app: &Rc<App>, mix: MixId) {
         if cfg.ui.focus_mix == mix && !cfg.ui.matrix {
             return;
         }
+        note_matrix_sidebar(app, &mut cfg);
         cfg.ui.focus_mix = mix;
         cfg.ui.matrix = false;
     }
@@ -1433,6 +1472,7 @@ fn wire_mix_views(app: &Rc<App>) {
             if cfg.ui.matrix == matrix {
                 return;
             }
+            note_matrix_sidebar(&app, &mut cfg);
             cfg.ui.matrix = matrix;
         }
         apply_view(&app);
@@ -1563,6 +1603,7 @@ fn create_mix(app: &Rc<App>, req: MixRequest) {
             }
         }
         if cfg.ui.advanced {
+            note_matrix_sidebar(app, &mut cfg);
             cfg.ui.focus_mix = id;
             cfg.ui.matrix = false;
         }
@@ -2252,6 +2293,7 @@ fn wire_close(app: &Rc<App>, window: &adw::ApplicationWindow) {
     let app = app.clone();
     let notified = Cell::new(false);
     window.connect_close_request(move |win| {
+        remember_window(&app, win);
         app.config.borrow().save();
         win.set_visible(false);
         if !notified.replace(true)
@@ -2276,6 +2318,7 @@ fn wire_quit(app: &Rc<App>, application: &adw::Application, window: &adw::Applic
     let application = application.clone();
     let window = window.clone();
     quit.connect_activate(move |_, _| {
+        remember_window(&app, &window);
         app.config.borrow().save();
         // Leave controller pads dark instead of frozen at the last state.
         let lit: Vec<(String, u8, u8)> = app.midi_led.borrow_mut().drain().map(|(k, _)| k).collect();
