@@ -1,3 +1,4 @@
+pub mod channel_settings;
 pub mod channel_strip;
 pub mod dbus;
 #[cfg(target_os = "linux")]
@@ -8,6 +9,8 @@ pub mod midi;
 pub mod mix_dialog;
 pub mod mix_list;
 pub mod outputs;
+#[cfg(target_os = "linux")]
+pub mod preferences;
 pub mod setup;
 pub mod sidebar;
 #[cfg(target_os = "linux")]
@@ -35,6 +38,11 @@ const CSS: &str = r#"
 /* The channel color button: a slim chip, not a full-height button. */
 .channel-strip .color-chip {
     min-height: 0;
+    padding: 2px 4px;
+}
+.channel-strip .strip-settings {
+    min-height: 0;
+    min-width: 0;
     padding: 2px 4px;
 }
 .meter {
