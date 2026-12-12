@@ -159,7 +159,8 @@ static int Install(const wchar_t* infArg)
     // would leave eight identical outputs: give each its default name now;
     // the naming service renames them after the app's channels later.
     std::wstring defaults[CF_RENDER_SLOTS];
-    if (NameEndpoints(defaults, 15000, true) < CF_RENDER_SLOTS + 2) {
+    std::wstring micDefaults[CF_MIC_SLOTS];
+    if (NameEndpoints(defaults, micDefaults, 15000, true) < CF_RENDER_SLOTS + CF_MIC_SLOTS) {
         fwprintf(stderr, L"Not all endpoints have appeared yet; run "
                          L"`crossfade-driver-setup name-endpoints` later to name them.\n");
     }
@@ -281,7 +282,8 @@ int wmain(int argc, wchar_t** argv)
     if (argc >= 2 && _wcsicmp(argv[1], L"name-endpoints") == 0) {
         // Reset to the defaults; a running app renames them again.
         std::wstring defaults[CF_RENDER_SLOTS];
-        int found = NameEndpoints(defaults, 0, true);
+        std::wstring micDefaults[CF_MIC_SLOTS];
+        int found = NameEndpoints(defaults, micDefaults, 0, true);
         wprintf(L"%d Crossfade endpoints found.\n", found);
         return found > 0 ? 0 : 1;
     }

@@ -3,8 +3,9 @@
 //! Renaming an audio endpoint needs administrator rights, so the app asks
 //! a small LocalSystem service, installed with the driver, to name the
 //! "Crossfade Channel N" outputs after their channels — "Crossfade: Game",
-//! like the channel sinks on Linux. Without the service nothing happens and
-//! the outputs keep their numbered names.
+//! like the channel sinks on Linux — and the virtual microphones after
+//! their mixes ("Crossfade Discord Mix"). Without the service nothing
+//! happens and the endpoints keep their default names.
 
 use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
@@ -23,6 +24,21 @@ pub fn channel_endpoint_name(channel_name: &str) -> String {
         return String::new();
     }
     clean_name(&format!("Crossfade: {name}"))
+}
+
+/// The description a microphone mix's endpoint should carry, cleaned the
+/// way the service cleans it.
+pub fn mic_endpoint_name(description: &str) -> String {
+    clean_name(description)
+}
+
+/// Default name of a mic slot's endpoint (`driver/setup/endpoints.cpp`).
+pub fn default_mic_name(slot: u8) -> String {
+    match slot {
+        0 => "Crossfade Stream Mix".to_string(),
+        1 => "Crossfade VOD Mix".to_string(),
+        n => format!("Crossfade Mix {}", n + 1),
+    }
 }
 
 /// Characters names must not contain: controls and bidi formatting
@@ -54,10 +70,11 @@ fn clean_name(name: &str) -> String {
     out.trim_end_matches(' ').to_string()
 }
 
-/// Ask the service to apply `names` (1-based slot, description; empty =
-/// the default "Crossfade Channel N"). Runs on a short-lived thread so a
-/// busy or missing service never stalls the UI.
-pub fn request(names: Vec<(u8, String)>) {
+/// Ask the service to apply `channels` (1-based render slot, description;
+/// empty = the default "Crossfade Channel N") and `mics` (1-based mic slot,
+/// description; empty = the slot's default name). Runs on a short-lived
+/// thread so a busy or missing service never stalls the UI.
+pub fn request(channels: Vec<(u8, String)>, mics: Vec<(u8, String)>) {
     std::thread::spawn(move || {
         // Identification only: whoever serves the pipe may learn who we
         // are but cannot act as us, should something else own the name.
@@ -69,9 +86,10 @@ pub fn request(names: Vec<(u8, String)>) {
         else {
             return;
         };
-        let message: String = names
+        let message: String = channels
             .iter()
             .map(|(slot, name)| format!("{slot}\t{name}\n"))
+            .chain(mics.iter().map(|(slot, name)| format!("m{slot}\t{name}\n")))
             .collect();
         if pipe.write_all(message.as_bytes()).is_ok() {
             let mut reply = [0u8; 16];

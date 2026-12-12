@@ -3,103 +3,95 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 
-use crate::config::MasterConfig;
+use crate::audio::MixId;
+use crate::config::{Config, MidiTarget, MixConfig, MixKind};
 
-use super::{label_factory, meter_pair, mute_button, MeterPair};
+use super::{label_factory, meter_pair, mix_class, mix_icon, mute_button, MeterPair};
 
-/// The OUTPUTS section: one row for the monitor mix (with hardware device
-/// selector), one for the stream mix, and — while the VOD mix is enabled —
-/// one for the VOD mix, each with level meter, master volume and master mute.
-pub struct OutputsPanel {
-    pub root: gtk::ListBox,
-    pub monitor_device: gtk::DropDown,
-    pub monitor_level: MeterPair,
-    pub monitor_scale: gtk::Scale,
-    pub monitor_mute: gtk::ToggleButton,
-    pub stream_level: MeterPair,
-    pub stream_scale: gtk::Scale,
-    pub stream_mute: gtk::ToggleButton,
-    pub vod_level: MeterPair,
-    pub vod_scale: gtk::Scale,
-    pub vod_mute: gtk::ToggleButton,
-    vod_row: gtk::ListBoxRow,
-    pub guard: Rc<Cell<bool>>,
-    /// Sink name behind each device drop-down position; `None` = system default.
-    pub sink_entries: RefCell<Vec<Option<String>>>,
-    last_labels: RefCell<Vec<String>>,
-    /// Keep both rows' columns equally wide.
-    _middle_size_group: gtk::SizeGroup,
-    _titles_size_group: gtk::SizeGroup,
+/// Device choices of the output selectors: (label, sink name; `None` =
+/// system default).
+pub type SinkItems = Vec<(String, Option<String>)>;
+
+type DeviceHook = Rc<dyn Fn(MixId, Option<String>)>;
+
+/// Callbacks for user edits in the outputs panel.
+#[derive(Default)]
+pub struct OutputHooks {
+    pub volume: Option<Rc<dyn Fn(MixId, f64)>>,
+    pub mute: Option<Rc<dyn Fn(MixId, bool)>>,
+    /// A hardware-output mix's device was picked (`None` = system default).
+    pub device: Option<DeviceHook>,
+    pub learn: Option<Rc<dyn Fn(MidiTarget)>>,
+    /// The "more mixes" row asks for Advanced view.
+    pub show_advanced: Option<Rc<dyn Fn()>>,
 }
 
-fn master_scale(tooltip: &str) -> gtk::Scale {
+struct OutputRow {
+    mix: MixId,
+    row: gtk::ListBoxRow,
+    level: MeterPair,
+    scale: gtk::Scale,
+    mute: gtk::ToggleButton,
+    device: Option<gtk::DropDown>,
+    /// Labels the drop-down model was last built from.
+    labels: RefCell<Vec<String>>,
+}
+
+/// The Outputs section of Simple view: one row per mix shown there, each
+/// with level meter, master volume and master mute; hardware-output mixes
+/// also get a device selector. Mixes only Advanced view shows are summed up
+/// in a last row.
+pub struct OutputsPanel {
+    pub root: gtk::ListBox,
+    rows: RefCell<Vec<OutputRow>>,
+    more_row: adw::ActionRow,
+    pub hooks: Rc<RefCell<OutputHooks>>,
+    guard: Rc<Cell<bool>>,
+    sinks: Rc<RefCell<SinkItems>>,
+    /// Keep every row's columns equally wide.
+    titles_group: gtk::SizeGroup,
+    middle_group: gtk::SizeGroup,
+}
+
+fn master_scale(mix: MixId, tooltip: &str) -> gtk::Scale {
     let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
     scale.set_draw_value(false);
     scale.set_hexpand(true);
     scale.set_tooltip_text(Some(tooltip));
+    scale.add_css_class(&mix_class(mix));
     scale
 }
 
-#[allow(clippy::too_many_arguments)]
-fn output_row(
-    icon: &str,
-    title: &str,
-    subtitle: &str,
-    middle: &gtk::Widget,
-    level: &gtk::Box,
-    scale: &gtk::Scale,
-    mute: &gtk::ToggleButton,
-    titles_group: &gtk::SizeGroup,
-) -> gtk::ListBoxRow {
-    let hbox = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(12)
-        .margin_top(12)
-        .margin_bottom(12)
-        .margin_start(12)
-        .margin_end(12)
-        .build();
+/// What a mix is for, as a one-line explanation below its name.
+pub fn mix_subtitle(mix: &MixConfig) -> String {
+    match (&mix.kind, mix.id) {
+        (MixKind::Output { .. }, MixId::MONITOR) => "What you hear locally".to_string(),
+        (MixKind::Output { .. }, _) => "Played on another output device".to_string(),
+        (MixKind::VirtualMic, MixId::VOD) => format!(
+            "Select “{}” as a second audio track for recordings",
+            mix.mic_description()
+        ),
+        (MixKind::VirtualMic, _) => format!(
+            "Select “{}” as microphone in OBS, Discord, etc.",
+            mix.mic_description()
+        ),
+    }
+}
 
-    let image = gtk::Image::from_icon_name(icon);
-    image.add_css_class("dim-label");
-    hbox.append(&image);
-
-    let titles = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    titles.set_width_request(190);
-    titles.set_valign(gtk::Align::Center);
-    let title_label = gtk::Label::builder().label(title).xalign(0.0).build();
-    title_label.add_css_class("heading");
-    let subtitle_label = gtk::Label::builder()
-        .label(subtitle)
-        .xalign(0.0)
-        .ellipsize(gtk::pango::EllipsizeMode::End)
-        .max_width_chars(30)
-        .tooltip_text(subtitle)
-        .build();
-    subtitle_label.add_css_class("caption");
-    subtitle_label.add_css_class("dim-label");
-    titles.append(&title_label);
-    titles.append(&subtitle_label);
-    titles_group.add_widget(&titles);
-    hbox.append(&titles);
-
-    middle.set_size_request(230, -1);
-    hbox.append(middle);
-
-    let meters = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    meters.set_hexpand(true);
-    meters.set_valign(gtk::Align::Center);
-    meters.append(level);
-    meters.append(scale);
-    hbox.append(&meters);
-
-    hbox.append(mute);
-
-    gtk::ListBoxRow::builder()
-        .activatable(false)
-        .selectable(false)
-        .child(&hbox)
-        .build()
+/// Right-click on a widget runs the learn hook for a target.
+pub fn attach_learn(
+    widget: &impl IsA<gtk::Widget>,
+    hook: impl Fn() -> Option<Rc<dyn Fn(MidiTarget)>> + 'static,
+    target: MidiTarget,
+) {
+    let gesture = gtk::GestureClick::new();
+    gesture.set_button(gtk::gdk::BUTTON_SECONDARY);
+    gesture.connect_pressed(move |_, _, _, _| {
+        if let Some(learn) = hook() {
+            learn(target);
+        }
+    });
+    widget.add_controller(gesture);
 }
 
 impl OutputsPanel {
@@ -108,128 +100,245 @@ impl OutputsPanel {
             .selection_mode(gtk::SelectionMode::None)
             .css_classes(["boxed-list"])
             .build();
-
-        let monitor_device = gtk::DropDown::builder()
-            .valign(gtk::Align::Center)
-            .tooltip_text("Device the monitor mix is played on")
+        let hooks: Rc<RefCell<OutputHooks>> = Rc::default();
+        let more_row = adw::ActionRow::builder()
+            .activatable(true)
+            .visible(false)
             .build();
-        monitor_device.set_factory(Some(&label_factory(18, true)));
-        monitor_device.set_list_factory(Some(&label_factory(44, false)));
-
-        let titles_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
-
-        let monitor_level = meter_pair();
-        let monitor_scale = master_scale("Monitor mix master volume");
-        let monitor_mute = mute_button("audio-headphones-symbolic", "Mute the monitor mix");
-        let monitor_row = output_row(
-            "audio-headphones-symbolic",
-            "Monitor Mix",
-            "What you hear locally",
-            monitor_device.upcast_ref(),
-            &monitor_level.root,
-            &monitor_scale,
-            &monitor_mute,
-            &titles_group,
-        );
-
-        let stream_level = meter_pair();
-        let stream_scale = master_scale("Stream mix master volume");
-        let stream_mute = mute_button("media-record-symbolic", "Mute the stream mix");
-        let stream_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        let stream_row = output_row(
-            "audio-input-microphone-symbolic",
-            "Stream Mix",
-            "Select “Crossfade Stream Mix” as microphone in OBS, Discord, etc.",
-            stream_spacer.upcast_ref(),
-            &stream_level.root,
-            &stream_scale,
-            &stream_mute,
-            &titles_group,
-        );
-
-        let vod_level = meter_pair();
-        let vod_scale = master_scale("VOD mix master volume");
-        let vod_mute = mute_button("camera-video-symbolic", "Mute the VOD mix");
-        let vod_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        let vod_row = output_row(
-            "camera-video-symbolic",
-            "VOD Mix",
-            "Select “Crossfade VOD Mix” as a second audio track for recordings",
-            vod_spacer.upcast_ref(),
-            &vod_level.root,
-            &vod_scale,
-            &vod_mute,
-            &titles_group,
-        );
-        vod_row.set_visible(false);
-
-        // Keep the middle column of all rows equally wide so the level
-        // meters and master sliders line up exactly. The titles group does
-        // the same for the title/subtitle column.
-        let middle_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
-        middle_group.add_widget(&monitor_device);
-        middle_group.add_widget(&stream_spacer);
-        middle_group.add_widget(&vod_spacer);
-
-        root.append(&monitor_row);
-        root.append(&stream_row);
-        root.append(&vod_row);
-
+        more_row.add_prefix(&gtk::Image::from_icon_name("view-grid-symbolic"));
+        more_row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+        {
+            let hooks = hooks.clone();
+            more_row.connect_activated(move |_| {
+                let hook = hooks.borrow().show_advanced.clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            });
+        }
         Self {
             root,
-            monitor_device,
-            monitor_level,
-            monitor_scale,
-            monitor_mute,
-            stream_level,
-            stream_scale,
-            stream_mute,
-            vod_level,
-            vod_scale,
-            vod_mute,
-            vod_row,
+            rows: RefCell::new(Vec::new()),
+            more_row,
+            hooks,
             guard: Rc::new(Cell::new(false)),
-            sink_entries: RefCell::new(Vec::new()),
-            last_labels: RefCell::new(Vec::new()),
-            _middle_size_group: middle_group,
-            _titles_size_group: titles_group,
+            sinks: Rc::new(RefCell::new(vec![("System Default".to_string(), None)])),
+            titles_group: gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal),
+            middle_group: gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal),
         }
     }
 
-    pub fn load_config(&self, m: &MasterConfig) {
-        self.guard.set(true);
-        self.monitor_scale.set_value(m.monitor_volume);
-        self.stream_scale.set_value(m.stream_volume);
-        self.vod_scale.set_value(m.vod_volume);
-        self.monitor_mute.set_active(m.monitor_muted);
-        self.stream_mute.set_active(m.stream_muted);
-        self.vod_mute.set_active(m.vod_muted);
-        self.guard.set(false);
-    }
-
-    pub fn set_vod_visible(&self, visible: bool) {
-        self.vod_row.set_visible(visible);
-    }
-
-    /// Rebuild the monitor output device selector.
-    pub fn set_output_sinks(
-        &self,
-        items: &[(String, Option<String>)],
-        current: &Option<String>,
-    ) {
-        let labels: Vec<String> = items.iter().map(|(l, _)| l.clone()).collect();
-        let entries: Vec<Option<String>> = items.iter().map(|(_, n)| n.clone()).collect();
-        let selected = entries.iter().position(|e| e == current).unwrap_or(0) as u32;
-        if *self.last_labels.borrow() == labels && self.monitor_device.selected() == selected {
-            return;
+    /// Recreate the rows for the mixes Simple view shows.
+    pub fn rebuild(&self, cfg: &Config) {
+        for r in self.rows.borrow_mut().drain(..) {
+            self.root.remove(&r.row);
         }
+        if self.more_row.parent().is_some() {
+            self.root.remove(&self.more_row);
+        }
+        let mut rows = Vec::new();
+        for mix in cfg.simple_mixes() {
+            let r = self.build_row(mix);
+            self.root.append(&r.row);
+            rows.push(r);
+        }
+        let hidden: Vec<&str> = cfg
+            .mixes
+            .iter()
+            .filter(|m| !m.show_in_simple)
+            .map(|m| m.name.as_str())
+            .collect();
+        self.more_row.set_visible(!hidden.is_empty());
+        if !hidden.is_empty() {
+            let title = match hidden.len() {
+                1 => "1 More Mix".to_string(),
+                n => format!("{n} More Mixes"),
+            };
+            self.more_row.set_title(&title);
+            self.more_row.set_subtitle(&gtk::glib::markup_escape_text(&format!(
+                "{} — shown in Advanced view",
+                hidden.join(", ")
+            )));
+        }
+        self.root.append(&self.more_row);
+        *self.rows.borrow_mut() = rows;
+        self.sync_devices(cfg);
+        self.load_config(cfg);
+    }
+
+    fn build_row(&self, mix: &MixConfig) -> OutputRow {
+        let id = mix.id;
+        let hbox = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(12)
+            .margin_top(12)
+            .margin_bottom(12)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
+
+        let image = gtk::Image::from_icon_name(mix_icon(mix));
+        image.add_css_class("dim-label");
+        hbox.append(&image);
+
+        let titles = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        titles.set_width_request(190);
+        titles.set_valign(gtk::Align::Center);
+        let title_label = gtk::Label::builder().label(&mix.name).xalign(0.0).build();
+        title_label.add_css_class("heading");
+        let subtitle = mix_subtitle(mix);
+        let subtitle_label = gtk::Label::builder()
+            .label(&subtitle)
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .max_width_chars(30)
+            .tooltip_text(&subtitle)
+            .build();
+        subtitle_label.add_css_class("caption");
+        subtitle_label.add_css_class("dim-label");
+        titles.append(&title_label);
+        titles.append(&subtitle_label);
+        self.titles_group.add_widget(&titles);
+        hbox.append(&titles);
+
+        let device = mix.is_output().then(|| {
+            let dd = gtk::DropDown::builder()
+                .valign(gtk::Align::Center)
+                .tooltip_text(format!("Device the {} is played on", mix.name))
+                .build();
+            dd.set_factory(Some(&label_factory(18, true)));
+            dd.set_list_factory(Some(&label_factory(44, false)));
+            let hooks = self.hooks.clone();
+            let guard = self.guard.clone();
+            let sinks = self.sinks.clone();
+            dd.connect_selected_notify(move |dd| {
+                if guard.get() {
+                    return;
+                }
+                let device = sinks
+                    .borrow()
+                    .get(dd.selected() as usize)
+                    .and_then(|(_, n)| n.clone());
+                let hook = hooks.borrow().device.clone();
+                if let Some(hook) = hook {
+                    hook(id, device);
+                }
+            });
+            dd
+        });
+        let middle: gtk::Widget = match &device {
+            Some(dd) => dd.clone().upcast(),
+            None => gtk::Box::new(gtk::Orientation::Horizontal, 0).upcast(),
+        };
+        middle.set_size_request(230, -1);
+        self.middle_group.add_widget(&middle);
+        hbox.append(&middle);
+
+        let level = meter_pair();
+        let scale = master_scale(id, &format!("{} master volume", mix.name));
+        let mute = mute_button(mix_icon(mix), &format!("Mute the {}", mix.name));
+        let meters = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        meters.set_hexpand(true);
+        meters.set_valign(gtk::Align::Center);
+        meters.append(&level.root);
+        meters.append(&scale);
+        hbox.append(&meters);
+        hbox.append(&mute);
+
+        {
+            let hooks = self.hooks.clone();
+            let guard = self.guard.clone();
+            scale.connect_value_changed(move |scale| {
+                if guard.get() {
+                    return;
+                }
+                let hook = hooks.borrow().volume.clone();
+                if let Some(hook) = hook {
+                    hook(id, scale.value());
+                }
+            });
+        }
+        {
+            let hooks = self.hooks.clone();
+            let guard = self.guard.clone();
+            mute.connect_toggled(move |btn| {
+                if guard.get() {
+                    return;
+                }
+                let hook = hooks.borrow().mute.clone();
+                if let Some(hook) = hook {
+                    hook(id, btn.is_active());
+                }
+            });
+        }
+        let learn = {
+            let hooks = self.hooks.clone();
+            move || hooks.borrow().learn.clone()
+        };
+        attach_learn(&scale, learn.clone(), MidiTarget::MasterVolume { mix: id });
+        attach_learn(&mute, learn, MidiTarget::MasterMute { mix: id });
+
+        let row = gtk::ListBoxRow::builder()
+            .activatable(false)
+            .selectable(false)
+            .child(&hbox)
+            .build();
+        OutputRow {
+            mix: id,
+            row,
+            level,
+            scale,
+            mute,
+            device,
+            labels: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Push master levels into the widgets without firing the handlers.
+    pub fn load_config(&self, cfg: &Config) {
         self.guard.set(true);
-        let strs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let model = gtk::StringList::new(&strs);
-        self.monitor_device.set_model(Some(&model));
-        self.monitor_device.set_selected(selected);
+        for r in self.rows.borrow().iter() {
+            if let Some(m) = cfg.mix(r.mix) {
+                r.scale.set_value(m.volume);
+                r.mute.set_active(m.muted);
+            }
+        }
         self.guard.set(false);
-        *self.last_labels.borrow_mut() = labels;
-        *self.sink_entries.borrow_mut() = entries;
+    }
+
+    pub fn set_levels(&self, mix: MixId, values: &[f64]) {
+        if let Some(r) = self.rows.borrow().iter().find(|r| r.mix == mix) {
+            r.level.set_levels(values);
+        }
+    }
+
+    /// Refresh the device selectors against the sinks on the server.
+    pub fn set_output_sinks(&self, items: &[(String, Option<String>)], cfg: &Config) {
+        *self.sinks.borrow_mut() = items.to_vec();
+        self.sync_devices(cfg);
+    }
+
+    fn sync_devices(&self, cfg: &Config) {
+        let sinks = self.sinks.borrow();
+        let labels: Vec<String> = sinks.iter().map(|(l, _)| l.clone()).collect();
+        for r in self.rows.borrow().iter() {
+            let Some(dd) = &r.device else {
+                continue;
+            };
+            let current = match cfg.mix(r.mix).map(|m| &m.kind) {
+                Some(MixKind::Output { device }) => device.clone(),
+                _ => None,
+            };
+            let selected = sinks.iter().position(|(_, n)| *n == current).unwrap_or(0) as u32;
+            if *r.labels.borrow() == labels && dd.selected() == selected {
+                continue;
+            }
+            self.guard.set(true);
+            let strs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            dd.set_model(Some(&gtk::StringList::new(&strs)));
+            dd.set_selected(selected);
+            self.guard.set(false);
+            *r.labels.borrow_mut() = labels.clone();
+        }
     }
 }

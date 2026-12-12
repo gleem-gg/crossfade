@@ -3,7 +3,10 @@ pub mod dbus;
 #[cfg(target_os = "linux")]
 pub mod effects;
 pub mod input_picker;
+pub mod matrix;
 pub mod midi;
+pub mod mix_dialog;
+pub mod mix_list;
 pub mod outputs;
 pub mod setup;
 pub mod sidebar;
@@ -15,7 +18,7 @@ pub mod tray;
 pub mod wave_xlr;
 pub mod window;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -42,6 +45,70 @@ const CSS: &str = r#"
     color: #e01b24;
     background-color: alpha(#e01b24, 0.12);
 }
+/* Advanced view: the strip's "other mixes" send rows. */
+.channel-strip .send-row {
+    padding: 2px 4px;
+    min-height: 0;
+}
+.channel-strip levelbar.send-bar block {
+    min-height: 4px;
+}
+.channel-strip .send-value {
+    font-feature-settings: "tnum";
+}
+.channel-strip .focus-value {
+    font-feature-settings: "tnum";
+    font-weight: bold;
+}
+/* Mix list (Advanced view). */
+.mix-list row {
+    padding: 6px 4px;
+}
+.mix-badge {
+    border-radius: 9999px;
+    min-width: 32px;
+    min-height: 32px;
+}
+.mix-tag {
+    font-size: smaller;
+    font-weight: bold;
+    padding: 0 6px;
+    border-radius: 9999px;
+    background-color: alpha(currentColor, 0.1);
+}
+.mix-header {
+    padding: 12px 18px;
+}
+.mix-header .mix-accent {
+    min-width: 4px;
+    border-radius: 2px;
+}
+/* Routing matrix. */
+.matrix-cell {
+    padding: 6px 10px;
+    border-radius: 9px;
+    min-width: 170px;
+}
+.matrix-cell.muted {
+    background-color: transparent;
+    outline: 1px dashed alpha(currentColor, 0.25);
+    outline-offset: -1px;
+}
+.matrix-head {
+    padding: 8px 10px;
+    border-radius: 9px;
+    border-top: 3px solid transparent;
+    background-color: alpha(currentColor, 0.05);
+}
+.matrix-row-head {
+    padding: 6px 10px;
+    border-radius: 9px;
+    background-color: alpha(currentColor, 0.05);
+}
+.matrix-row-head .color-bar {
+    min-width: 4px;
+    border-radius: 2px;
+}
 "#;
 
 pub fn load_css() {
@@ -57,6 +124,76 @@ pub fn load_css() {
         // main) resolvable by name like theme icons.
         gtk::IconTheme::for_display(&display)
             .add_resource_path("/gg/gleem/Crossfade/icons");
+    }
+}
+
+thread_local! {
+    static MIX_CSS: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
+}
+
+/// (Re)generate the per-mix color classes (`mix-<id>`): fader highlights,
+/// send bars, badges, matrix cells and headers take the mix's accent color.
+/// Called whenever mixes are added, removed or recolored.
+pub fn update_mix_css(config: &crate::config::Config) {
+    let mut css = String::new();
+    for m in &config.mixes {
+        let Some((r, g, b)) = m.color_rgb() else {
+            continue;
+        };
+        let c = format!("rgb({r},{g},{b})");
+        let n = m.id.0;
+        css.push_str(&format!(
+            "scale.mix-{n} highlight {{ background-color: {c}; }}\n\
+             levelbar.mix-{n} block.filled {{ background-color: {c}; }}\n\
+             .mix-badge.mix-{n} {{ background-color: alpha({c}, 0.2); color: {c}; }}\n\
+             .mix-dot.mix-{n} {{ background-color: {c}; }}\n\
+             .mix-accent.mix-{n} {{ background-color: {c}; }}\n\
+             .matrix-head.mix-{n} {{ border-top-color: {c}; }}\n\
+             .matrix-cell.mix-{n} {{ background-color: alpha({c}, 0.14); }}\n\
+             .matrix-cell.mix-{n}.muted {{ background-color: transparent; }}\n"
+        ));
+    }
+    MIX_CSS.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let provider = cell.get_or_insert_with(|| {
+            let provider = gtk::CssProvider::new();
+            if let Some(display) = gdk::Display::default() {
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &provider,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+                );
+            }
+            provider
+        });
+        provider.load_from_string(&css);
+    });
+}
+
+/// Symbolic icon standing for a mix: what it is for at a glance.
+pub fn mix_icon(mix: &crate::config::MixConfig) -> &'static str {
+    use crate::audio::MixId;
+    match mix.id {
+        MixId::MONITOR => "audio-headphones-symbolic",
+        MixId::STREAM => "media-record-symbolic",
+        MixId::VOD if !mix.is_output() => "camera-video-symbolic",
+        _ if mix.is_output() => "audio-speakers-symbolic",
+        _ => "audio-input-microphone-symbolic",
+    }
+}
+
+/// CSS class carrying a mix's accent color (see `update_mix_css`).
+pub fn mix_class(mix: crate::audio::MixId) -> String {
+    format!("mix-{}", mix.0)
+}
+
+/// A send/master level as shown next to faders: "75 %"-style percent, or
+/// "Off" while muted.
+pub fn level_text(volume: f64, muted: bool) -> String {
+    if muted {
+        "Off".to_string()
+    } else {
+        format!("{}%", (volume * 100.0).round() as i64)
     }
 }
 

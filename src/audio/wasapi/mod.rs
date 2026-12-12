@@ -3,10 +3,14 @@
 //!
 //! ```text
 //!  capture endpoint ─┐                         ┌─▶ monitor bus ──▶ headphones
-//!  (or loopback of a ├──▶ engine thread (mix) ─┼─▶ stream bus ──▶ "Crossfade Stream Mix" (driver)
-//!   "Crossfade       │                         └─▶ VOD bus    ──▶ "Crossfade VOD Mix"    (driver)
-//!   Channel N")     ─┘
+//!  (or loopback of a ├──▶ engine thread (mix) ─┼─▶ stream bus ──▶ "Crossfade Stream Mix" (driver mic 0)
+//!   "Crossfade       │                         ├─▶ mix bus    ──▶ "Crossfade Discord Mix" (driver mic N)
+//!   Channel N")     ─┘                         └─▶ mix bus    ──▶ another hardware output
 //! ```
+//!
+//! One bus per configured mix: hardware-output mixes play on a render
+//! endpoint (master gain applied there), microphone mixes feed one of the
+//! driver's fixed virtual microphones (master folded into the sends).
 //!
 //! Channels that expose a device (Virtual, App, catch-all) are backed by one
 //! of the driver's fixed render endpoints ("Crossfade Channel N"), recorded
@@ -34,12 +38,12 @@ use gtk::glib;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 
 use self::devices::{Devices, Endpoint};
-use self::driver::{DriverRole, MAX_SLOTS};
-use self::engine::{Command, Engine, EngineEvent, InputSpec};
+use self::driver::{DriverRole, MAX_MICS, MAX_SLOTS};
+use self::engine::{Command, Engine, EngineEvent, InputSpec, MixOut};
 use self::policy::AppRouting;
 use self::sessions::Sessions;
-use super::{AudioEvent, Mix, SinkEntry, SourceEntry, is_elgato_wave, is_wave_xlr};
-use crate::config::{self, Assignment, ChannelConfig, Config, MasterConfig};
+use super::{AudioEvent, MixId, SinkEntry, SourceEntry, is_elgato_wave, is_wave_xlr};
+use crate::config::{self, Assignment, Config, MixKind};
 
 /// Sources that record a render endpoint ("monitors") are named with this
 /// prefix in front of the endpoint id.
@@ -50,18 +54,9 @@ const SESSION_INTERVAL: Duration = Duration::from_secs(1);
 /// chatty); re-enumerate at most this often.
 const DEVICE_DEBOUNCE: Duration = Duration::from_millis(250);
 
-/// Effective volume and mute of one channel's send into a mix; the stream
-/// and VOD sends fold their master level in, exactly like the Linux side.
-fn mix_levels(c: &ChannelConfig, m: &MasterConfig, mix: Mix) -> (f64, bool) {
-    match mix {
-        Mix::Monitor => (c.monitor_volume, c.monitor_muted),
-        Mix::Stream => (
-            c.stream_volume * m.stream_volume,
-            c.stream_muted || m.stream_muted,
-        ),
-        Mix::Vod => (c.vod_volume * m.vod_volume, c.vod_muted || m.vod_muted),
-    }
-}
+/// Endpoint names last requested from the naming service: render slots,
+/// mic slots.
+type NameRequest = (Vec<(u8, String)>, Vec<(u8, String)>);
 
 /// Fader position → linear gain, on PulseAudio's cubic software-volume
 /// curve so the faders feel the same on both platforms.
@@ -88,7 +83,7 @@ struct Inner {
     /// Processes we pinned to a Crossfade endpoint (pid → endpoint id).
     routes: HashMap<u32, String>,
     /// Endpoint names last requested from the naming service, and when.
-    names_requested: Option<(Vec<(u8, String)>, Instant)>,
+    names_requested: Option<(NameRequest, Instant)>,
     poll: Option<glib::SourceId>,
     last_device_scan: Instant,
     last_session_scan: Instant,
@@ -189,14 +184,12 @@ impl WasapiManager {
         self.refresh_devices();
         self.assign_slots();
         self.adopt_stale_routes();
+        self.apply_mixes();
 
         let ids: Vec<u64> = self.inner.borrow().config.borrow().channels.iter().map(|c| c.id).collect();
         for id in ids {
             self.rebuild_channel(id);
         }
-        self.apply_master_monitor();
-        self.apply_vod_mix();
-        self.setup_monitor_output();
         self.scan_sessions();
         self.start_poll();
         self.emit(AudioEvent::Ready);
@@ -267,7 +260,10 @@ impl WasapiManager {
             for id in ids {
                 self.send_input(id);
             }
-            self.setup_monitor_output();
+            // The driver may have appeared (or been updated to more
+            // microphones): mixes still without a microphone get one now.
+            self.assign_mic_slots();
+            self.send_mixes();
             self.sync_endpoint_names();
             self.emit(AudioEvent::DevicesChanged);
         }
@@ -323,6 +319,31 @@ impl WasapiManager {
     /// did not take effect (no service) is retried at most every 30 s.
     fn sync_endpoint_names(&self) {
         const RETRY: Duration = Duration::from_secs(30);
+        // Microphones: named after the mix holding the slot; slots without
+        // a mix (and mixes whose name is the default anyway) keep the
+        // default name. Only drivers with the microphone pool (and so a
+        // naming service that knows "m<slot>" lines) get mic names: an
+        // older service would reject the whole request.
+        let mics: Vec<(u8, String)> = {
+            let inner = self.inner.borrow();
+            let pool = inner
+                .endpoints
+                .iter()
+                .any(|e| matches!(e.role, Some(DriverRole::Mic(s)) if s >= 2));
+            let cfg = inner.config.borrow();
+            (0..if pool { MAX_MICS as u8 } else { 0 })
+                .map(|slot| {
+                    let name = cfg
+                        .mixes
+                        .iter()
+                        .find(|m| !m.is_output() && m.mic_slot == Some(slot))
+                        .map(|m| namer::mic_endpoint_name(&m.mic_description()))
+                        .filter(|n| *n != namer::default_mic_name(slot))
+                        .unwrap_or_default();
+                    (slot + 1, name)
+                })
+                .collect()
+        };
         let wanted: Vec<(u8, String)> = {
             let inner = self.inner.borrow();
             let cfg = inner.config.borrow();
@@ -355,6 +376,17 @@ impl WasapiManager {
                     .iter()
                     .find(|e| e.role == Some(DriverRole::Channel(slot - 1)))
                     .is_some_and(|e| e.name != expected && !e.name.starts_with(&format!("{expected} (")))
+            }) || mics.iter().any(|(slot, name)| {
+                let expected = if name.is_empty() {
+                    namer::default_mic_name(slot - 1)
+                } else {
+                    name.clone()
+                };
+                inner
+                    .endpoints
+                    .iter()
+                    .find(|e| e.role == Some(DriverRole::Mic(slot - 1)))
+                    .is_some_and(|e| e.name != expected && !e.name.starts_with(&format!("{expected} (")))
             })
         };
         let mut inner = self.inner.borrow_mut();
@@ -362,14 +394,15 @@ impl WasapiManager {
             inner.names_requested = None;
             return;
         }
+        let request = (wanted, mics);
         if let Some((last, at)) = &inner.names_requested
-            && *last == wanted
+            && *last == request
             && at.elapsed() < RETRY
         {
             return;
         }
-        inner.names_requested = Some((wanted.clone(), Instant::now()));
-        namer::request(wanted);
+        inner.names_requested = Some((request.clone(), Instant::now()));
+        namer::request(request.0, request.1);
     }
 
     fn slot_endpoint(&self, slot: u8) -> Option<String> {
@@ -414,14 +447,16 @@ impl WasapiManager {
         let gains = {
             let inner = self.inner.borrow();
             let cfg = inner.config.borrow();
-            let Some(ch) = cfg.channel(id) else {
+            if cfg.channel(id).is_none() {
                 return;
-            };
-            let g = |mix| {
-                let (v, muted) = mix_levels(ch, &cfg.master, mix);
-                gain(v, muted)
-            };
-            [g(Mix::Monitor), g(Mix::Stream), g(Mix::Vod)]
+            }
+            cfg.mixes
+                .iter()
+                .filter_map(|m| {
+                    let (v, muted) = cfg.send_levels(id, m.id)?;
+                    Some((m.id, gain(v, muted)))
+                })
+                .collect()
         };
         self.send(Command::SetGains { id, gains });
     }
@@ -452,17 +487,8 @@ impl WasapiManager {
         self.sync_endpoint_names();
     }
 
-    pub fn apply_channel_mix(&self, id: u64, _mix: Mix) {
+    pub fn apply_channel_mix(&self, id: u64, _mix: MixId) {
         self.send_gains(id);
-    }
-
-    pub fn apply_master_monitor(&self) {
-        let g = {
-            let inner = self.inner.borrow();
-            let m = &inner.config.borrow().master;
-            gain(m.monitor_volume, m.monitor_muted)
-        };
-        self.send(Command::SetMonitorGain(g));
     }
 
     fn all_gains(&self) {
@@ -472,39 +498,131 @@ impl WasapiManager {
         }
     }
 
-    pub fn apply_master_stream(&self) {
-        self.all_gains();
-    }
-
-    pub fn apply_master_vod(&self) {
-        self.all_gains();
-    }
-
-    /// The VOD microphone endpoint always exists (driver endpoints are
-    /// static); disabling the mix just stops feeding it.
-    pub fn apply_vod_mix(&self) {
-        let on = self.inner.borrow().config.borrow().vod_mix_enabled;
-        self.send(Command::SetVod(on));
-    }
-
-    /// Route the monitor mix to the configured output, else the system
-    /// default — unless the default is one of our own endpoints, which
-    /// would feed the mix back into itself.
-    pub fn setup_monitor_output(&self) {
-        let target = {
+    /// Apply a mix's master level: on the engine's output stage for a
+    /// hardware output, folded into every send for a microphone mix.
+    pub fn apply_master(&self, mix: MixId) {
+        let output = {
             let inner = self.inner.borrow();
-            let configured = inner.config.borrow().master.monitor_device.clone();
+            let cfg = inner.config.borrow();
+            cfg.mix(mix).map(|m| (m.is_output(), gain(m.volume, m.muted)))
+        };
+        match output {
+            Some((true, g)) => self.send(Command::SetMasterGain { mix, gain: g }),
+            Some((false, _)) => self.all_gains(),
+            None => {}
+        }
+    }
+
+    /// Bring the engine in line with `config.mixes`: buses for new mixes,
+    /// none for removed ones, destinations for changed ones. Driver
+    /// endpoints are static, so a microphone mix only claims a mic slot.
+    pub fn apply_mixes(&self) {
+        self.assign_mic_slots();
+        self.send_mixes();
+        let mixes: Vec<MixId> = self.inner.borrow().config.borrow().mixes.iter().map(|m| m.id).collect();
+        for mix in mixes {
+            self.apply_master(mix);
+        }
+        self.all_gains();
+        self.sync_endpoint_names();
+    }
+
+    /// Route a hardware-output mix to its configured (or the default)
+    /// output.
+    pub fn setup_mix_output(&self, _mix: MixId) {
+        self.send_mixes();
+    }
+
+    /// How many microphone mixes the driver can carry: as many virtual
+    /// microphones as it exposes (older drivers have two).
+    pub fn max_virtual_mics(&self) -> Option<usize> {
+        let present = self
+            .inner
+            .borrow()
+            .endpoints
+            .iter()
+            .filter(|e| matches!(e.role, Some(DriverRole::Mic(_))))
+            .count();
+        Some(if present == 0 { MAX_MICS } else { present })
+    }
+
+    /// Give every microphone mix a mic slot, keeping previous assignments
+    /// so apps keep finding their microphone. The Stream mix always owns
+    /// slot 0 ("Crossfade Stream Mix"); slot 1 ("Crossfade VOD Mix") goes
+    /// to the VOD mix, and to other mixes only when every other slot is
+    /// taken, so its default name rarely shows on the wrong mix.
+    fn assign_mic_slots(&self) {
+        let available = self.max_virtual_mics().unwrap_or(MAX_MICS).min(MAX_MICS);
+        let inner = self.inner.borrow();
+        let mut cfg = inner.config.borrow_mut();
+        let mut used = [false; MAX_MICS];
+        used[0] = true;
+        for m in &mut cfg.mixes {
+            if m.is_output() {
+                m.mic_slot = None;
+            } else if m.id == MixId::STREAM {
+                m.mic_slot = Some(0);
+            }
+        }
+        for m in &mut cfg.mixes {
+            if m.is_output() || m.id == MixId::STREAM {
+                continue;
+            }
+            match m.mic_slot {
+                Some(s) if (s as usize) < available && !used[s as usize] => used[s as usize] = true,
+                _ => m.mic_slot = None,
+            }
+        }
+        if let Some(vod) = cfg.mix_mut(MixId::VOD)
+            && !vod.is_output()
+            && vod.mic_slot.is_none()
+            && !used[1]
+            && available > 1
+        {
+            vod.mic_slot = Some(1);
+            used[1] = true;
+        }
+        for m in &mut cfg.mixes {
+            if m.is_output() || m.mic_slot.is_some() {
+                continue;
+            }
+            let free = (2..available).chain((available > 1).then_some(1)).find(|&s| !used[s]);
+            if let Some(s) = free {
+                used[s] = true;
+                m.mic_slot = Some(s as u8);
+            }
+        }
+    }
+
+    /// Tell the engine every mix and where it goes. Hardware outputs fall
+    /// back to the system default while their device is absent — unless
+    /// the default is one of our own endpoints, which would feed the mix
+    /// back into itself.
+    fn send_mixes(&self) {
+        let mixes: Vec<(MixId, MixOut)> = {
+            let inner = self.inner.borrow();
+            let cfg = inner.config.borrow();
             let hardware = |id: &str| {
                 inner
                     .endpoints
                     .iter()
                     .any(|e| e.is_render && e.role.is_none() && e.id == id)
             };
-            configured
-                .filter(|d| hardware(d))
-                .or_else(|| inner.default_render.clone().filter(|d| hardware(d)))
+            cfg.mixes
+                .iter()
+                .filter_map(|m| match &m.kind {
+                    MixKind::Output { device } => {
+                        let target = device
+                            .clone()
+                            .filter(|d| hardware(d))
+                            .or_else(|| inner.default_render.clone().filter(|d| hardware(d)));
+                        Some((m.id, MixOut::Output(target)))
+                    }
+                    MixKind::VirtualMic => m.mic_slot.map(|slot| (m.id, MixOut::Mic(slot))),
+                })
+                .collect()
         };
-        self.send(Command::SetMonitor(target));
+        self.send(Command::SetMixes(mixes));
     }
 
     /// Release every per-app pin and stop the engine, then call `done`.
@@ -745,12 +863,44 @@ impl WasapiManager {
 
     /// Endpoint id of the "Crossfade Stream Mix" microphone.
     pub fn stream_mic(&self) -> Option<String> {
-        self.inner
-            .borrow()
+        self.mix_mic(MixId::STREAM)
+    }
+
+    /// Endpoint id of a microphone mix's virtual microphone.
+    pub fn mix_mic(&self, mix: MixId) -> Option<String> {
+        let inner = self.inner.borrow();
+        let slot = inner.config.borrow().mix(mix).filter(|m| !m.is_output())?.mic_slot?;
+        inner
             .endpoints
             .iter()
-            .find(|e| e.role == Some(DriverRole::StreamMic))
+            .find(|e| e.role == Some(DriverRole::Mic(slot)))
             .map(|e| e.id.clone())
+    }
+
+    /// Where a mix can be found: the microphone name other apps show for a
+    /// microphone mix, the device a hardware output plays on.
+    pub fn mix_device_label(&self, mix: MixId) -> String {
+        let Some(m) = self.inner.borrow().config.borrow().mix(mix).cloned() else {
+            return String::new();
+        };
+        match &m.kind {
+            MixKind::VirtualMic => {
+                if m.mic_slot.is_none() {
+                    return "No free virtual microphone".to_string();
+                }
+                // The endpoint's name once the naming service renamed it;
+                // until then (or without the service) what it will be.
+                let wanted = m.mic_description();
+                self.mix_mic(mix)
+                    .and_then(|e| self.device_label(&e))
+                    .filter(|n| n.starts_with(&wanted))
+                    .unwrap_or(wanted)
+            }
+            MixKind::Output { device } => device
+                .as_ref()
+                .and_then(|d| self.device_label(d))
+                .unwrap_or_else(|| "System default output".to_string()),
+        }
     }
 
     /// Display name of any endpoint, including our own.

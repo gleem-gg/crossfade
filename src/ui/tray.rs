@@ -19,7 +19,7 @@ use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 
-use crate::audio::Mix;
+use crate::audio::MixId;
 use crate::config::Config;
 
 use super::window::ControlAction;
@@ -282,7 +282,7 @@ impl Tray {
         match mic_channel(&config) {
             Some(channel) => MicState {
                 channel: Some(channel.id),
-                muted: channel.stream_muted,
+                muted: channel.send(MixId::STREAM).muted,
             },
             None => MicState {
                 channel: None,
@@ -567,18 +567,23 @@ impl Tray {
                     return;
                 };
                 let muted = !state.muted;
-                // Mute towards everyone who is listening. The monitor mix is
-                // deliberately left alone: it is the user's own headphones,
-                // and it is routinely muted there already.
-                (self.deps.perform)(ControlAction::SetChannelMute {
-                    id: channel,
-                    mix: Mix::Stream,
-                    muted: Some(muted),
-                });
-                if self.deps.config.borrow().vod_mix_enabled {
+                // Mute towards everyone who is listening: every microphone
+                // mix. Hardware outputs are deliberately left alone: the
+                // monitor is the user's own headphones, and the mic is
+                // routinely muted there already.
+                let mics: Vec<MixId> = self
+                    .deps
+                    .config
+                    .borrow()
+                    .mixes
+                    .iter()
+                    .filter(|m| !m.is_output())
+                    .map(|m| m.id)
+                    .collect();
+                for mix in mics {
                     (self.deps.perform)(ControlAction::SetChannelMute {
                         id: channel,
-                        mix: Mix::Vod,
+                        mix,
                         muted: Some(muted),
                     });
                 }

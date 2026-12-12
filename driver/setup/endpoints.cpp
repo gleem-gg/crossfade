@@ -84,7 +84,7 @@ static void EnsureStereo(IMMDevice* device, const std::wstring& name, bool verbo
 }
 
 // The KS reference string an endpoint's topology filter was registered
-// under ("stream", "vod", "ch3"), lowercased; empty if it is not ours.
+// under ("stream", "vod", "mic3", "ch3"), lowercased; empty if it is not ours.
 // Endpoints are recognized by this, never by their (renameable) name.
 static std::wstring EndpointRef(const wchar_t* filterPath)
 {
@@ -107,13 +107,33 @@ static int SlotOf(const std::wstring& ref)
     return 0;
 }
 
-std::wstring DefaultEndpointName(const std::wstring& ref)
+// Microphone slot (1-based) of a reference string, or 0.
+static int MicSlotOf(const std::wstring& ref)
 {
     if (ref == L"stream") {
-        return L"Crossfade Stream Mix";
+        return 1;
     }
     if (ref == L"vod") {
+        return 2;
+    }
+    if (ref.size() == 4 && ref.compare(0, 3, L"mic") == 0 && ref[3] >= L'3' &&
+        ref[3] < L'1' + CF_MIC_SLOTS) {
+        return ref[3] - L'0';
+    }
+    return 0;
+}
+
+std::wstring DefaultEndpointName(const std::wstring& ref)
+{
+    switch (MicSlotOf(ref)) {
+    case 0:
+        break;
+    case 1:
+        return L"Crossfade Stream Mix";
+    case 2:
         return L"Crossfade VOD Mix";
+    default:
+        return L"Crossfade Mix " + std::to_wstring(MicSlotOf(ref));
     }
     if (int slot = SlotOf(ref)) {
         return L"Crossfade Channel " + std::to_wstring(slot);
@@ -149,10 +169,10 @@ static void NameEndpoint(IMMDevice* device, const std::wstring& name, bool verbo
     store->Release();
 }
 
-int NameEndpoints(const std::wstring (&channelNames)[CF_RENDER_SLOTS], DWORD waitMs,
-                  bool verbose)
+int NameEndpoints(const std::wstring (&channelNames)[CF_RENDER_SLOTS],
+                  const std::wstring (&micNames)[CF_MIC_SLOTS], DWORD waitMs, bool verbose)
 {
-    const int expected = CF_RENDER_SLOTS + 2;
+    const int expected = CF_RENDER_SLOTS + CF_MIC_SLOTS;
     IMMDeviceEnumerator* enumerator = nullptr;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                 IID_PPV_ARGS(&enumerator)))) {
@@ -190,8 +210,11 @@ int NameEndpoints(const std::wstring (&channelNames)[CF_RENDER_SLOTS], DWORD wai
             if (!name.empty()) {
                 found++;
                 int slot = SlotOf(ref);
+                int mic = MicSlotOf(ref);
                 if (slot && !channelNames[slot - 1].empty()) {
                     name = channelNames[slot - 1];
+                } else if (mic && !micNames[mic - 1].empty()) {
+                    name = micNames[mic - 1];
                 }
                 NameEndpoint(device, name, verbose);
                 if (!slot) {

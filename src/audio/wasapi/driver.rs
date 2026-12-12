@@ -2,9 +2,12 @@
 //!
 //! The driver exposes fixed endpoints:
 //!
-//! - two capture endpoints, "Crossfade Stream Mix" and "Crossfade VOD Mix",
-//!   whose audio this app pushes in through a private KS property on their
-//!   wave filters;
+//! - `MAX_MICS` capture endpoints — "Crossfade Stream Mix" (mic slot 0),
+//!   "Crossfade VOD Mix" (slot 1) and "Crossfade Mix 3…6" — whose audio this
+//!   app pushes in through a private KS property on their wave filters.
+//!   Each microphone mix is given one of them (`MixConfig::mic_slot`), and
+//!   the naming service renames it after the mix ("Crossfade Discord Mix").
+//!   Drivers before the mic pool only have slots 0 and 1;
 //! - `MAX_SLOTS` render endpoints, "Crossfade Channel 1…8", which discard
 //!   what is played to them. The engine records them through ordinary
 //!   WASAPI loopback, so they work like the per-channel null sinks on Linux.
@@ -27,6 +30,8 @@ use windows::core::{GUID, PCWSTR};
 
 /// Number of "Crossfade Channel N" render endpoints (= `MAX_CHANNELS`).
 pub const MAX_SLOTS: usize = 8;
+/// Number of virtual microphone endpoints (`CF_MIC_SLOTS`).
+pub const MAX_MICS: usize = 6;
 
 /// KSPROPSETID_Crossfade.
 const PROPSET: GUID = GUID::from_u128(0x9c877548_3cf8_4138_88e2_c2d6dfb6b26b);
@@ -43,8 +48,8 @@ const KSPROPERTY_TYPE_SET: u32 = 0x0000_0002;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DriverRole {
-    StreamMic,
-    VodMic,
+    /// 0-based microphone slot (0 = Stream Mix, 1 = VOD Mix).
+    Mic(u8),
     /// 0-based render slot.
     Channel(u8),
 }
@@ -56,15 +61,31 @@ const TOPO_VOD: &str = "\\cftopovod";
 const TOPO_CHANNEL: &str = "\\cftopoch";
 const WAVE_STREAM: &str = "\\cfwavestream";
 const WAVE_VOD: &str = "\\cfwavevod";
+/// Mic slots 2.. are "CfTopoMic3".."CfTopoMic6" (1-based like the names).
+const TOPO_MIC: &str = "\\cftopomic";
+const WAVE_MIC: &str = "\\cfwavemic";
+
+/// Wave filter reference string of a mic slot, lowercased.
+fn mic_wave_suffix(slot: u8) -> String {
+    match slot {
+        0 => WAVE_STREAM.to_string(),
+        1 => WAVE_VOD.to_string(),
+        n => format!("{WAVE_MIC}{}", n + 1),
+    }
+}
 
 /// Map the KS topology filter an endpoint is connected to back to its role.
 pub fn role_from_filter_path(path: &str) -> Option<DriverRole> {
     let p = path.to_ascii_lowercase();
     if p.ends_with(TOPO_STREAM) {
-        return Some(DriverRole::StreamMic);
+        return Some(DriverRole::Mic(0));
     }
     if p.ends_with(TOPO_VOD) {
-        return Some(DriverRole::VodMic);
+        return Some(DriverRole::Mic(1));
+    }
+    if let Some(idx) = p.rfind(TOPO_MIC) {
+        let n: u8 = p[idx + TOPO_MIC.len()..].parse().ok()?;
+        return (3..=MAX_MICS as u8).contains(&n).then(|| DriverRole::Mic(n - 1));
     }
     let idx = p.rfind(TOPO_CHANNEL)?;
     let n: u8 = p[idx + TOPO_CHANNEL.len()..].parse().ok()?;
@@ -202,13 +223,12 @@ unsafe impl Send for MicFeed {}
 impl MicFeed {
     pub fn open(role: DriverRole) -> Option<Self> {
         let suffix = match role {
-            DriverRole::StreamMic => WAVE_STREAM,
-            DriverRole::VodMic => WAVE_VOD,
+            DriverRole::Mic(slot) => mic_wave_suffix(slot),
             DriverRole::Channel(_) => return None,
         };
         let path = audio_interfaces()
             .into_iter()
-            .find(|p| p.to_ascii_lowercase().ends_with(suffix))?;
+            .find(|p| p.to_ascii_lowercase().ends_with(&suffix))?;
         let wide = windows::core::HSTRING::from(path);
         // SAFETY: opening a KS filter by its interface path.
         let handle = unsafe {
@@ -276,6 +296,20 @@ impl Drop for MicFeed {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{DriverRole, role_from_filter_path};
 
-
-
+    #[test]
+    fn endpoints_map_to_their_slots() {
+        let base = r"\\?\ROOT#MEDIA#0000#{6994ad04-93ef-11d0-a3cc-00a0c9223196}";
+        let role = |name: &str| role_from_filter_path(&format!("{base}\\{name}"));
+        assert_eq!(role("CfTopoStream"), Some(DriverRole::Mic(0)));
+        assert_eq!(role("cftopovod"), Some(DriverRole::Mic(1)));
+        assert_eq!(role("CfTopoMic3"), Some(DriverRole::Mic(2)));
+        assert_eq!(role("CfTopoMic6"), Some(DriverRole::Mic(5)));
+        assert_eq!(role("CfTopoMic7"), None);
+        assert_eq!(role("CfTopoMic2"), None);
+        assert_eq!(role("CfTopoCh8"), Some(DriverRole::Channel(7)));
+    }
+}

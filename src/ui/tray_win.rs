@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-use crate::audio::Mix;
+use crate::audio::MixId;
 use crate::config::Config;
 
 use super::window::ControlAction;
@@ -202,7 +202,8 @@ impl Tray {
     /// (channel id, stream-muted, name) of the microphone channel.
     fn mic(&self) -> Option<(u64, bool, String)> {
         let config = self.deps.config.borrow();
-        super::setup::mic_channel(&config).map(|c| (c.id, c.stream_muted, c.name.clone()))
+        super::setup::mic_channel(&config)
+            .map(|c| (c.id, c.send(MixId::STREAM).muted, c.name.clone()))
     }
 
     fn update(&self, op: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE) {
@@ -270,12 +271,24 @@ impl Tray {
         };
         match chosen {
             ID_MUTE => {
-                if let Some((id, _, _)) = mic {
-                    (self.deps.perform)(ControlAction::SetChannelMute {
-                        id,
-                        mix: Mix::Stream,
-                        muted: None,
-                    });
+                if let Some((id, muted, _)) = mic {
+                    // Every microphone mix, like the Linux tray.
+                    let mics: Vec<MixId> = self
+                        .deps
+                        .config
+                        .borrow()
+                        .mixes
+                        .iter()
+                        .filter(|m| !m.is_output())
+                        .map(|m| m.id)
+                        .collect();
+                    for mix in mics {
+                        (self.deps.perform)(ControlAction::SetChannelMute {
+                            id,
+                            mix,
+                            muted: Some(!muted),
+                        });
+                    }
                 }
             }
             ID_SHOW => (self.deps.present)(),
