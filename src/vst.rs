@@ -54,6 +54,56 @@ pub struct VstEntry {
     pub name: String,
     pub audio_ins: u32,
     pub audio_outs: u32,
+    /// Position among the plugins discovery found in the same binary, in
+    /// the binary's own order. Derived on every scan, never cached.
+    #[serde(skip)]
+    pub class_index: usize,
+}
+
+impl VstEntry {
+    /// Whether the plugin host can actually load this plugin. Carla 2.5
+    /// always instantiates the first class of a multi-plugin VST3 bundle,
+    /// whatever is requested (the host rejects the mismatch); the other
+    /// classes are listed by discovery but unusable. crossfade-vsthost.exe
+    /// (Windows) selects classes by their ID, so it loads every one.
+    pub fn loadable(&self) -> bool {
+        cfg!(windows)
+            || self.format != VstFormat::Vst3
+            || self.class_index == 0
+            || carla_loads_any_vst3_class()
+    }
+}
+
+/// The installed Carla's version ("2.5.10"), from its Python frontend.
+pub fn carla_version() -> Option<String> {
+    ["/usr/share/carla/carla_shared.py", "/usr/local/share/carla/carla_shared.py"]
+        .iter()
+        .find_map(|p| fs::read_to_string(p).ok())?
+        .lines()
+        .find_map(|l| {
+            let v = l.trim().strip_prefix("VERSION")?.trim_start().strip_prefix('=')?;
+            Some(v.trim().trim_matches('"').trim_matches('\'').to_string())
+        })
+        .filter(|v| !v.is_empty())
+}
+
+/// Whether Carla can select any class of a multi-plugin VST3 bundle.
+/// Verified broken in 2.5.10 (every class loads as the first one); assumed
+/// fixed from 2.6 on. Unknown versions count as broken.
+fn carla_loads_any_vst3_class() -> bool {
+    let Some(v) = carla_version() else {
+        return false;
+    };
+    let mut parts = v.split('.').map(|p| {
+        p.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<u32>()
+            .unwrap_or(0)
+    });
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0);
+    (major, minor) >= (2, 6)
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -289,6 +339,7 @@ fn discover(tool: &Path, path: &str, format: VstFormat) -> Vec<VstEntry> {
                 name,
                 audio_ins: v["audio_ins"].as_u64().unwrap_or(0) as u32,
                 audio_outs: v["audio_outs"].as_u64().unwrap_or(0) as u32,
+                class_index: 0,
             })
         })
         .collect()
@@ -351,6 +402,7 @@ fn discover(tool: &Path, path: &str, format: VstFormat) -> Vec<VstEntry> {
                         },
                         audio_ins: ains,
                         audio_outs: aouts,
+                        class_index: plugins.len(),
                     });
                 }
                 in_block = false;
@@ -411,7 +463,10 @@ pub fn scan() -> Vec<VstEntry> {
                 e
             }
         };
-        result.extend(entries);
+        result.extend(entries.into_iter().enumerate().map(|(i, mut e)| {
+            e.class_index = i;
+            e
+        }));
     }
     // Drop cache rows for binaries that no longer exist.
     let live: std::collections::HashSet<&String> =

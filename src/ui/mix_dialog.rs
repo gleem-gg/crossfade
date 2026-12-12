@@ -174,17 +174,23 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: MixDialogDeps) {
         "audio-speakers-symbolic",
         Some(&mic_check),
     );
-    let labels: Vec<&str> = deps.sinks.iter().map(|(l, _)| l.as_str()).collect();
-    let device_row = adw::ComboRow::builder()
-        .title("Device")
-        .model(&gtk::StringList::new(&labels))
-        .build();
     let current_device = match editing.as_ref().map(|m| &m.kind) {
         Some(MixKind::Output { device }) => device.clone(),
         _ => None,
     };
+    // A configured device that is unplugged right now stays a choice, so
+    // saving other edits does not silently move the mix to the default.
+    let mut sinks = deps.sinks.clone();
+    if current_device.is_some() && !sinks.iter().any(|(_, n)| *n == current_device) {
+        sinks.push(("Configured Device (Disconnected)".to_string(), current_device.clone()));
+    }
+    let labels: Vec<&str> = sinks.iter().map(|(l, _)| l.as_str()).collect();
+    let device_row = adw::ComboRow::builder()
+        .title("Device")
+        .model(&gtk::StringList::new(&labels))
+        .build();
     device_row.set_selected(
-        deps.sinks
+        sinks
             .iter()
             .position(|(_, n)| *n == current_device)
             .unwrap_or(0) as u32,
@@ -284,6 +290,12 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: MixDialogDeps) {
         let apply = apply.clone();
         let cfg = deps.config.clone();
         let mic_available = deps.mic_available || !creating && !is_output;
+        // Linux has to recreate a renamed microphone (Windows renames its
+        // endpoint in place); apps using it may fall back to another one.
+        let old_mic = editing
+            .as_ref()
+            .filter(|m| cfg!(target_os = "linux") && !m.is_output())
+            .map(|m| m.mic_description());
         Rc::new(move || {
             let text = name.text().trim().to_string();
             apply.set_sensitive(!text.is_empty());
@@ -292,10 +304,16 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: MixDialogDeps) {
                 ..crate::config::MixConfig::default()
             };
             if mic_available {
-                mic_row.set_subtitle(&glib::markup_escape_text(&format!(
+                let mut subtitle = format!(
                     "Appears as “{}” in Discord, OBS and other apps",
                     probe.mic_description()
-                )));
+                );
+                if old_mic.as_ref().is_some_and(|old| *old != probe.mic_description()) {
+                    subtitle.push_str(
+                        ". Renaming recreates the microphone: apps using it may need to select it again.",
+                    );
+                }
+                mic_row.set_subtitle(&glib::markup_escape_text(&subtitle));
             }
             let echo: Vec<String> = cfg
                 .echo_channels(&text)
@@ -348,7 +366,6 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: MixDialogDeps) {
     }
     {
         let dialog = dialog.clone();
-        let sinks = deps.sinks.clone();
         let on_apply = deps.on_apply;
         apply.connect_clicked(move |_| {
             let text = name.text().trim().to_string();

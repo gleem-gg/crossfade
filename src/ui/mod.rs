@@ -1,3 +1,4 @@
+pub mod channel_settings;
 pub mod channel_strip;
 pub mod dbus;
 pub mod effects;
@@ -7,6 +8,8 @@ pub mod midi;
 pub mod mix_dialog;
 pub mod mix_list;
 pub mod outputs;
+#[cfg(target_os = "linux")]
+pub mod preferences;
 pub mod setup;
 pub mod sidebar;
 #[cfg(target_os = "linux")]
@@ -14,6 +17,8 @@ pub mod tray;
 #[cfg(windows)]
 #[path = "tray_win.rs"]
 pub mod tray;
+#[cfg(target_os = "linux")]
+pub mod wave_watchdog;
 pub mod wave_xlr;
 pub mod window;
 
@@ -34,6 +39,11 @@ const CSS: &str = r#"
 /* The channel color button: a slim chip, not a full-height button. */
 .channel-strip .color-chip {
     min-height: 0;
+    padding: 2px 4px;
+}
+.channel-strip .strip-settings {
+    min-height: 0;
+    min-width: 0;
     padding: 2px 4px;
 }
 .meter {
@@ -179,7 +189,6 @@ pub fn update_mix_css(config: &crate::config::Config) {
             "scale.mix-{n} highlight {{ background-color: {c}; }}\n\
              levelbar.mix-{n} block.filled {{ background-color: {c}; }}\n\
              .mix-badge.mix-{n} {{ background-color: alpha({c}, 0.2); color: {c}; }}\n\
-             .mix-dot.mix-{n} {{ background-color: {c}; }}\n\
              .mix-accent.mix-{n} {{ background-color: {c}; }}\n\
              .matrix-head.mix-{n} {{ border-top-color: {c}; }}\n\
              .matrix-cell.mix-{n} {{ background-color: alpha({c}, 0.14); }}\n\
@@ -228,6 +237,52 @@ pub fn mix_mute_icon(mix: &crate::config::MixConfig) -> &'static str {
 /// CSS class carrying a mix's accent color (see `update_mix_css`).
 pub fn mix_class(mix: crate::audio::MixId) -> String {
     format!("mix-{}", mix.0)
+}
+
+/// The tray's microphone mute (the menu item toggles on the Stream mix's
+/// state). Muting silences the microphone channel in every microphone mix
+/// it is live in — towards everyone listening — and remembers those mixes
+/// in `muted_here`; unmuting brings back only those (and always the Stream
+/// mix), so a mix where the user keeps the microphone muted on purpose
+/// stays muted. Hardware outputs are left alone: the monitor is the user's
+/// own headphones, and the mic is routinely muted there already.
+pub fn toggle_mic_mute(
+    config: &RefCell<crate::config::Config>,
+    perform: &dyn Fn(window::ControlAction),
+    channel: u64,
+    muted_here: &RefCell<Vec<crate::audio::MixId>>,
+) {
+    use crate::audio::MixId;
+    let (muting, live) = {
+        let cfg = config.borrow();
+        let Some(ch) = cfg.channel(channel) else {
+            return;
+        };
+        let live: Vec<MixId> = cfg
+            .mixes
+            .iter()
+            .filter(|m| !m.is_output() && !ch.send(m.id).muted)
+            .map(|m| m.id)
+            .collect();
+        (!ch.send(MixId::STREAM).muted, live)
+    };
+    let mixes = if muting {
+        muted_here.replace(live.clone());
+        live
+    } else {
+        let mut mixes = muted_here.take();
+        if !mixes.contains(&MixId::STREAM) {
+            mixes.push(MixId::STREAM);
+        }
+        mixes
+    };
+    for mix in mixes {
+        perform(window::ControlAction::SetChannelMute {
+            id: channel,
+            mix,
+            muted: Some(muting),
+        });
+    }
 }
 
 /// A send/master level as shown next to faders: "75 %"-style percent, or

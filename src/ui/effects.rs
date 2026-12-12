@@ -12,9 +12,9 @@ use gtk::{gio, glib};
 
 use crate::audio::AudioManager;
 use crate::config::Config;
-use crate::rack::{VstParamInfo, VstState};
 #[cfg(target_os = "linux")]
 use crate::lv2;
+use crate::rack::{Latency, VstParamInfo, VstState};
 use crate::vst;
 
 /// Everything the dialog needs from the main window.
@@ -592,9 +592,16 @@ fn build_vst_group(state: &Rc<DialogState>) -> adw::PreferencesGroup {
             match runtime_entry {
                 Some(rt) => match &rt.state {
                     VstState::Loaded => {
+                        let mut subtitle = Vec::new();
+                        if let Some(l) = rt.latency.filter(|l| l.frames > 0) {
+                            subtitle.push(format!("Latency: {}", latency_text(l)));
+                        }
                         if rt.params.is_empty() {
-                            row.set_subtitle("No editable parameters");
+                            subtitle.push("No editable parameters".to_string());
                             row.set_enable_expansion(false);
+                        }
+                        if !subtitle.is_empty() {
+                            row.set_subtitle(&subtitle.join(" · "));
                         }
                         for param in &rt.params {
                             let value = plugin
@@ -623,6 +630,25 @@ fn build_vst_group(state: &Rc<DialogState>) -> adw::PreferencesGroup {
         group.add(&row);
     }
 
+    // Plugins with lookahead delay the channel; show what the rack adds up
+    // to (monitoring delay, A/V sync offsets).
+    let total = runtime
+        .iter()
+        .filter(|rt| matches!(rt.state, VstState::Loaded))
+        .filter_map(|rt| rt.latency)
+        .fold(None, |acc: Option<Latency>, l| {
+            Some(Latency {
+                frames: acc.map_or(0, |a| a.frames).saturating_add(l.frames),
+                sample_rate: l.sample_rate,
+            })
+        });
+    if let Some(total) = total.filter(|t| t.frames > 0) {
+        group.set_description(Some(&format!(
+            "{description} Total latency: {}.",
+            latency_text(total)
+        )));
+    }
+
     if available {
         let add_row = adw::ButtonRow::builder()
             .title("Add VST Plugin…")
@@ -642,6 +668,15 @@ fn build_vst_group(state: &Rc<DialogState>) -> adw::PreferencesGroup {
     }
 
     group
+}
+
+/// "10.7 ms (512 samples)".
+fn latency_text(l: Latency) -> String {
+    if l.sample_rate > 0.0 {
+        format!("{:.1} ms ({} samples)", l.millis(), l.frames)
+    } else {
+        format!("{} samples", l.frames)
+    }
 }
 
 /// One VST parameter row: a switch for toggle parameters, otherwise a slider.
@@ -767,9 +802,13 @@ fn open_vst_picker(state: &Rc<DialogState>) {
         let picker = picker.clone();
         let state = state.clone();
         glib::MainContext::default().spawn_local(async move {
-            let entries = handle.await.unwrap_or_default();
+            let all = handle.await.unwrap_or_default();
             list.remove(&scanning);
-            if entries.is_empty() {
+            // Classes the installed Carla cannot instantiate (see
+            // VstEntry::loadable) would only fail with an error once added.
+            let (entries, hidden): (Vec<_>, Vec<_>) =
+                all.into_iter().partition(vst::VstEntry::loadable);
+            if entries.is_empty() && hidden.is_empty() {
                 let row = adw::ActionRow::builder()
                     .title("No VST Plugins Found")
                     .subtitle(vst::SEARCHED)
@@ -799,6 +838,23 @@ fn open_vst_picker(state: &Rc<DialogState>) {
                 });
                 list.append(&row);
             }
+            if !hidden.is_empty() {
+                let version = vst::carla_version().unwrap_or_else(|| "2.5".to_string());
+                let row = adw::ActionRow::builder()
+                    .title("Some Plugins Are Hidden")
+                    .subtitle(glib::markup_escape_text(&format!(
+                        "{} plugins from multi-plugin VST3 bundles are not listed: \
+                         Carla {version} can only load the first plugin of such a \
+                         bundle. If LV2 versions are installed, add them to the \
+                         effect chain instead.",
+                        hidden.len()
+                    )))
+                    .build();
+                row.add_prefix(&gtk::Image::from_icon_name("dialog-information-symbolic"));
+                // Stays visible whatever the search says.
+                row.set_widget_name("note");
+                list.append(&row);
+            }
         });
     }
 
@@ -806,7 +862,7 @@ fn open_vst_picker(state: &Rc<DialogState>) {
         let search = search.clone();
         list.set_filter_func(move |row| {
             let text = search.text().to_lowercase();
-            if text.is_empty() {
+            if text.is_empty() || row.widget_name() == "note" {
                 return true;
             }
             let Some(row) = row.downcast_ref::<adw::ActionRow>() else {

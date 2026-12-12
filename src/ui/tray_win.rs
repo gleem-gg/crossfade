@@ -62,6 +62,8 @@ struct Tray {
     icon_muted: HICON,
     /// Mute state as last shown, so refreshes stay silent.
     shown: Cell<Option<bool>>,
+    /// Mixes the mute item silenced, which unmuting restores.
+    muted_mixes: RefCell<Vec<MixId>>,
 }
 
 thread_local! {
@@ -112,6 +114,7 @@ pub fn register(_application: &adw::Application, deps: TrayDeps) -> Option<Rc<dy
         icon_live: themed_icon(ICON_LIVE, light).unwrap_or_else(fallback),
         icon_muted: themed_icon(ICON_MUTED, light).unwrap_or_else(fallback),
         shown: Cell::new(None),
+        muted_mixes: RefCell::new(Vec::new()),
     });
     TRAY.with(|t| *t.borrow_mut() = Some(tray.clone()));
     tray.update(NIM_ADD);
@@ -271,24 +274,13 @@ impl Tray {
         };
         match chosen {
             ID_MUTE => {
-                if let Some((id, muted, _)) = mic {
-                    // Every microphone mix, like the Linux tray.
-                    let mics: Vec<MixId> = self
-                        .deps
-                        .config
-                        .borrow()
-                        .mixes
-                        .iter()
-                        .filter(|m| !m.is_output())
-                        .map(|m| m.id)
-                        .collect();
-                    for mix in mics {
-                        (self.deps.perform)(ControlAction::SetChannelMute {
-                            id,
-                            mix,
-                            muted: Some(!muted),
-                        });
-                    }
+                if let Some((id, _, _)) = mic {
+                    super::toggle_mic_mute(
+                        &self.deps.config,
+                        &*self.deps.perform,
+                        id,
+                        &self.muted_mixes,
+                    );
                 }
             }
             ID_SHOW => (self.deps.present)(),

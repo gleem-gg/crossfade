@@ -61,6 +61,16 @@ be off for test signing):
 
 Remove everything again with `.\crossfade-driver-setup.exe uninstall`.
 
+Running `install` again updates the driver in place and keeps every endpoint's
+ID, so OBS and Discord keep their selected Crossfade devices. Windows
+replaces a device's endpoints (new IDs) whenever the device's driver is
+reinstalled, because each endpoint records the device's install date and
+installed driver. The setup tool therefore installs the new driver without
+restarting the device. It writes the new values into the existing endpoints,
+then restarts the device once. That restart also brings up endpoints the
+update adds. Updating with Device Manager or `pnputil` still gives every
+endpoint a new ID.
+
 ### Endpoint names
 
 Windows names speaker-type endpoints generically, so all eight outputs

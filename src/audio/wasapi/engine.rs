@@ -82,8 +82,74 @@ pub enum MixOut {
     Mic(u8),
 }
 
+/// Per-channel input conditioning and lip-sync delay, applied to the
+/// channel's input before it is sent into the mixes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Processing {
+    /// Feed both sides from one input side: 0 = left, 1 = right.
+    pub mono_from: Option<usize>,
+    /// Linear gain per side: input gain, balance and polarity.
+    pub gains: [f32; 2],
+    /// Lip-sync delay in frames, for the mixes listed in `delayed`.
+    pub delay: usize,
+    pub delayed: Vec<MixId>,
+    /// Meter the raw input instead of the conditioned signal.
+    pub meter_input: bool,
+}
+
+impl Default for Processing {
+    fn default() -> Self {
+        Self {
+            mono_from: None,
+            gains: [1.0; 2],
+            delay: 0,
+            delayed: Vec::new(),
+            meter_input: false,
+        }
+    }
+}
+
+impl Processing {
+    /// Condition one block in place.
+    fn apply(&self, block: &mut [Frame]) {
+        if self.mono_from.is_none() && self.gains == [1.0; 2] {
+            return;
+        }
+        for f in block {
+            if let Some(side) = self.mono_from {
+                *f = [f[side]; 2];
+            }
+            f[0] *= self.gains[0];
+            f[1] *= self.gains[1];
+        }
+    }
+}
+
+/// Fold a block into a channel's peak meter.
+fn meter(peak: &mut [f32; 2], block: &[Frame]) {
+    for f in block {
+        peak[0] = peak[0].max(f[0].abs());
+        peak[1] = peak[1].max(f[1].abs());
+    }
+}
+
+/// Delay `block` through `line`, which holds exactly `delay` frames
+/// between calls (a changed delay drops or pads the oldest audio).
+fn delay_block(line: &mut VecDeque<Frame>, delay: usize, block: &[Frame], out: &mut Vec<Frame>) {
+    while line.len() > delay {
+        line.pop_front();
+    }
+    while line.len() < delay {
+        line.push_front([0.0; 2]);
+    }
+    line.extend(block.iter().copied());
+    out.clear();
+    out.extend(line.drain(..block.len()));
+}
+
 pub enum Command {
     SetInput { id: u64, input: Option<InputSpec> },
+    SetProcessing { id: u64, processing: Processing },
     /// Linear send gains into each mix; mixes not listed get silence.
     SetGains { id: u64, gains: Vec<(MixId, f32)> },
     Remove(u64),
@@ -455,7 +521,10 @@ struct Input {
     /// zipper noise).
     sends: HashMap<MixId, SendGain>,
     peak: [f32; 2],
-    /// This tick's audio, after the plugins.
+    processing: Processing,
+    delay_line: VecDeque<Frame>,
+    /// This tick's audio: the input, then the plugins' output, then
+    /// conditioned.
     block: Vec<Frame>,
     fx: Option<FxLink>,
     /// The current block went to the plugin host.
@@ -480,6 +549,8 @@ impl Input {
             fifo: Elastic::new(INPUT_TARGET),
             sends: HashMap::new(),
             peak: [0.0; 2],
+            processing: Processing::default(),
+            delay_line: VecDeque::new(),
             block: Vec::with_capacity(MAX_BLOCK),
             fx: None,
             fx_submitted: false,
@@ -604,6 +675,13 @@ impl State {
                     input.sends.entry(mix).or_default().target = gain;
                 }
             }
+            Command::SetProcessing { id, processing } => {
+                let input = self.inputs.entry(id).or_insert_with(Input::new);
+                if processing.delay == 0 {
+                    input.delay_line = VecDeque::new();
+                }
+                input.processing = processing;
+            }
             Command::Remove(id) => {
                 self.inputs.remove(&id);
             }
@@ -629,11 +707,11 @@ impl State {
                     };
                     self.buses.push(bus);
                 }
-                // Sends into removed mixes are forgotten with them.
-                let ids: Vec<MixId> = self.buses.iter().map(|b| b.id).collect();
-                for input in self.inputs.values_mut() {
-                    input.sends.retain(|mix, _| ids.contains(mix));
-                }
+                // Sends are kept even for mixes without a bus: a microphone
+                // mix that only gets its bus later (a driver with more
+                // microphones appeared) must play at the levels already
+                // sent. Sends into removed mixes go silent with the next
+                // SetGains, which no longer lists them.
             }
             Command::SetMasterGain { mix, gain } => {
                 if let Some(bus) = self.buses.iter_mut().find(|b| b.id == mix) {
@@ -723,6 +801,10 @@ impl State {
                 input.retry_at = now + RETRY_INTERVAL;
             }
             input.fifo.pull(n, &mut input.block);
+            // The raw input meter reads the block before the plugins.
+            if input.processing.meter_input {
+                meter(&mut input.peak, &input.block);
+            }
             input.fx_submitted = input.fx.as_mut().is_some_and(|fx| fx.submit(&input.block));
         }
         // ...then their results, all against one deadline.
@@ -753,14 +835,24 @@ impl State {
             let _ = self.events.send(EngineEvent::FxStalled(id));
         }
 
+        // Conditioning comes after the plugins, as on Linux, where the
+        // VST rack feeds the filter chain that starts with it.
         for input in self.inputs.values_mut() {
-            for f in &input.block {
-                input.peak[0] = input.peak[0].max(f[0].abs());
-                input.peak[1] = input.peak[1].max(f[1].abs());
+            input.processing.apply(&mut input.block);
+            if !input.processing.meter_input {
+                meter(&mut input.peak, &input.block);
+            }
+            if input.processing.delay > 0 {
+                delay_block(&mut input.delay_line, input.processing.delay, &input.block, &mut scratch.delayed);
             }
             for bus in &mut self.buses {
                 let Some(send) = input.sends.get_mut(&bus.id) else {
                     continue;
+                };
+                let block = if input.processing.delay > 0 && input.processing.delayed.contains(&bus.id) {
+                    &scratch.delayed
+                } else {
+                    &input.block
                 };
                 let (from, to) = (send.gain, send.target);
                 send.gain = to;
@@ -768,7 +860,7 @@ impl State {
                     continue;
                 }
                 let step = (to - from) / n as f32;
-                for (i, (dst, src)) in bus.buf.iter_mut().zip(&input.block).enumerate() {
+                for (i, (dst, src)) in bus.buf.iter_mut().zip(block).enumerate() {
                     let g = from + step * i as f32;
                     dst[0] += src[0] * g;
                     dst[1] += src[1] * g;
@@ -837,6 +929,8 @@ impl State {
 #[derive(Default)]
 struct Scratch {
     block: Vec<Frame>,
+    /// The current input's block through its lip-sync delay.
+    delayed: Vec<Frame>,
 }
 
 fn run(commands: Receiver<Command>, events: Sender<EngineEvent>) {

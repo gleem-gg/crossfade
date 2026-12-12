@@ -305,7 +305,9 @@ pub struct MixHeader {
     mute: gtk::ToggleButton,
     /// Faders / Matrix switch.
     pub view: adw::ToggleGroup,
-    mix: Cell<MixId>,
+    /// The mix shown; shared with the controls' handlers, which must act on
+    /// whatever mix is shown when they fire.
+    mix: Rc<Cell<MixId>>,
     guard: Rc<Cell<bool>>,
     pub hooks: Rc<RefCell<HeaderHooks>>,
 }
@@ -400,7 +402,7 @@ impl MixHeader {
             value,
             mute,
             view,
-            mix: Cell::new(MixId::STREAM),
+            mix: Rc::new(Cell::new(MixId::STREAM)),
             guard: Rc::new(Cell::new(false)),
             hooks: Rc::default(),
         };

@@ -382,7 +382,8 @@ impl FxHosts {
     /// (restarting it when the set changed, stopping it when there is
     /// none).
     pub fn ensure(&mut self, id: u64, cfg: &ChannelConfig) -> Ensure {
-        let desc = rack::signature(cfg);
+        let entries = rack::entries(cfg);
+        let desc = rack::signature(&entries);
         let mut fails = 0;
         if let Some(host) = self.hosts.get(&id) {
             if host.desc == desc {
@@ -402,7 +403,8 @@ impl FxHosts {
         if desc.is_empty() {
             return Ensure::Restarted;
         }
-        let (load, runtime) = rack::load_command(cfg);
+        let load = rack::load_command(&entries);
+        let runtime = rack::loading_runtime(&entries);
         let generation = self.next_generation;
         self.next_generation += 1;
         let mut host = Host {
@@ -521,7 +523,7 @@ impl FxHosts {
                 }
                 continue;
             }
-            let outcome = rack::handle_reply(&mut host.runtime, &line);
+            let outcome = rack::handle_reply(id, &mut host.runtime, &line);
             if outcome.structure_changed || !outcome.params.is_empty() {
                 events.push(HostEvent::Reply(id, outcome));
             }
@@ -541,7 +543,7 @@ impl FxHosts {
                 host.fails += 1;
             }
             let msg = if host.fails >= 2 {
-                "The plugin host keeps crashing; this plugin set stays off until it changes"
+                rack::RACK_CRASHING
             } else {
                 "The plugin host crashed; restarting it"
             };

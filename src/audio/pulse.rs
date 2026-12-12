@@ -20,6 +20,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gtk::glib;
 use libpulse_binding as pulse;
@@ -31,11 +32,11 @@ use pulse::context::{Context, FlagSet as CtxFlagSet, State as CtxState};
 use pulse::def::BufferAttr;
 use pulse::proplist::{properties, Proplist};
 use pulse::sample::{Format, Spec};
-use pulse::stream::{FlagSet as StreamFlagSet, PeekResult, Stream};
+use pulse::stream::{FlagSet as StreamFlagSet, PeekResult, State as StreamState, Stream};
 use pulse::volume::{ChannelVolumes, Volume};
 
 use super::{is_elgato_wave, is_wave_xlr, AudioEvent, LevelTarget, MixId, SinkEntry, SourceEntry};
-use crate::config::{self, Assignment, Config, MixConfig, MixKind};
+use crate::config::{self, Assignment, Config, InputMap, MeterTap, MixConfig, MixKind};
 use crate::fx::{self, FxEvent, FxManager};
 use crate::lv2;
 
@@ -44,8 +45,16 @@ const OWN_PREFIX: &str = "Crossfade_";
 /// so leftovers from a crashed pre-0.8 session can't linger. Remove after a
 /// transition release or two.
 const LEGACY_PREFIX: &str = "OpenWave_";
-const LOOPBACK_ARGS: &str = "latency_msec=30";
 const INVALID_INDEX: u32 = u32::MAX;
+/// Longest a hardware-output mix's device loopback is held back for capture
+/// on the same card (startup deferral, hotplug hold): a stalled capture must
+/// never cost the user their monitor audio for good.
+const OUTPUT_HOLD: Duration = Duration::from_secs(8);
+/// How long a re-appeared Elgato Wave capture device is left alone before
+/// its channel is wired: a capture stream opened within about a second of
+/// the device enumerating (observed after a firmware restart) gets no
+/// frames, while one opened a few seconds later runs.
+const WAVE_SETTLE: Duration = Duration::from_secs(3);
 
 pub fn channel_sink_name(id: u64) -> String {
     format!("{OWN_PREFIX}Ch{id}")
@@ -103,12 +112,61 @@ fn sanitize_desc(s: &str) -> String {
 /// `media.name` and opts out of session-manager volume/target restoring —
 /// otherwise WirePlumber "restores" our loopbacks and meters onto whatever
 /// sink/source a same-named stream used in an earlier session.
-fn loopback_args(source: &str, sink: &str, tag: &str) -> String {
+/// `latency_ms` is the loopback's fixed end-to-end latency (PipeWire
+/// buffers up to it), which also carries a channel's lip-sync delay.
+///
+/// The capture side also carries `CAPTURE_STAY_PUT`: when its device
+/// disconnects it stays unlinked instead of falling back to the default
+/// source, which would put another microphone on the mixes (#37).
+fn loopback_args(source: &str, sink: &str, tag: &str, latency_ms: u32) -> String {
     format!(
-        "source=\"{source}\" sink=\"{sink}\" {LOOPBACK_ARGS} \
+        "source=\"{source}\" sink=\"{sink}\" latency_msec={latency_ms} \
          sink_input_properties='media.name=\"{tag} out\" state.restore-props=false state.restore-target=false' \
-         source_output_properties='media.name=\"{tag} in\" state.restore-props=false state.restore-target=false'"
+         source_output_properties='media.name=\"{tag} in\" state.restore-props=false state.restore-target=false {CAPTURE_STAY_PUT}'"
     )
+}
+
+/// Keeps a capture stream on its own device: `node.dont-fallback` stops
+/// WirePlumber from re-linking it to another source when the device goes
+/// away, and `node.linger` keeps the unlinked stream alive so it re-links
+/// to the same device when that returns.
+const CAPTURE_STAY_PUT: &str = "node.dont-fallback=true node.linger=true";
+
+/// The listed device a configured name refers to: the exact name, else the
+/// name with the ".N" suffix WirePlumber appends when a device re-appears
+/// before its previous node is gone ("…analog-stereo" →
+/// "…analog-stereo.2"). WirePlumber keeps that suffix until it restarts.
+fn resolve_device<'a>(wanted: &str, names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let mut suffixed = None;
+    for name in names {
+        if name == wanted {
+            return Some(name);
+        }
+        let dedup = name
+            .strip_prefix(wanted)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if dedup && suffixed.is_none() {
+            suffixed = Some(name);
+        }
+    }
+    suffixed
+}
+
+/// The card part of an ALSA device name, shared by a card's sinks and
+/// sources: "alsa_output.usb-Elgato_…-00.analog-stereo" and
+/// "alsa_input.usb-Elgato_…-00.mono-fallback" both yield "usb-Elgato_…-00".
+/// Lets same-card checks work before the other side is on the server.
+/// WirePlumber's ".N" dedup suffix (see resolve_device) is not part of it.
+fn device_stem(name: &str) -> Option<&str> {
+    let rest = name
+        .strip_prefix("alsa_output.")
+        .or_else(|| name.strip_prefix("alsa_input."))?;
+    let rest = match rest.rsplit_once('.') {
+        Some((head, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => rest,
+    };
+    rest.rsplit_once('.').map(|(stem, _)| stem)
 }
 
 /// Addresses one managed loopback, for the fast post-load volume apply.
@@ -160,6 +218,12 @@ struct Loopback {
     target: String,
     /// Source the capture side must stay attached to (empty = not enforced).
     source_target: String,
+    /// Latency (ms) the module was loaded with; a mismatch with the config
+    /// means it must be reloaded (see `reconcile_latency`).
+    latency: u32,
+    /// Token of the load request that owns this entry: a module-load
+    /// callback carrying another token lost the race and unloads itself.
+    request: u64,
 }
 
 /// Wiring deferred until the channel's FX bridge nodes show up on the
@@ -183,15 +247,30 @@ struct ChannelRuntime {
     /// Null sink in front of the Carla rack (JACK clients are not valid
     /// loopback targets, so the rack taps this sink's monitor via pw-link).
     vstin_module: Option<u32>,
+    /// The channel is wired through its running VST host (input loopback
+    /// into the VSTIn sink, pw-links started).
+    vst_wired: bool,
     pending_wire: Option<PendingWire>,
     /// Configured capture source that is not on the server yet; the channel
     /// is wired as soon as it appears (USB devices enumerate late at login).
     pending_source: Option<String>,
+    /// When a parked Elgato Wave capture device was first seen again; it is
+    /// wired once it has been listed for WAVE_SETTLE.
+    source_seen: Option<Instant>,
     /// What the channel's sends record from once it is wired (its input, or
     /// the FX chain's output); mixes created later add their send from it.
     wired_source: Option<String>,
     /// One send per mix.
     sends: BTreeMap<MixId, Loopback>,
+    /// Input mapping of the conditioning stage in the running filter chain
+    /// (`None` = the channel is wired without a chain): while it matches
+    /// the config, gain/balance/polarity changes are applied live.
+    cond_map: Option<InputMap>,
+    /// What the channel meter can tap once wired: the raw input, and the
+    /// signal after conditioning and effects (the chain's output, or the
+    /// input again when there is no chain).
+    meter_input: Option<String>,
+    meter_post: Option<String>,
 }
 
 /// Server state of one mix bus.
@@ -209,6 +288,13 @@ struct MixRuntime {
     out: Loopback,
     out_generation: u64,
     out_pending: bool,
+    /// Latency (ms) the device loopback was requested with.
+    out_latency: u32,
+    /// When creating the device loopback was first held back because a
+    /// capture device on the target's card is not capturing yet (a Wave
+    /// plugged in while Crossfade runs); see output_held. Reset whenever
+    /// the device loopback is (re)created.
+    hold_since: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -240,6 +326,33 @@ struct Inner {
     outputs_deferred: bool,
     peaks: HashMap<LevelTarget, Rc<RefCell<Stream>>>,
     refresh_queued: bool,
+    /// Last loopback load-request token handed out (see `Loopback::request`).
+    last_request: u64,
+    /// ALSA card of each hardware capture device, by source index (for
+    /// the Elgato Wave watchdog, which reads the card's status files).
+    source_alsa_cards: HashMap<u32, u32>,
+    /// Last liveness probe sent (see `ping`), and since when probes have
+    /// gone unanswered.
+    ping_sent: Option<Instant>,
+    unanswered_since: Option<Instant>,
+    /// Connecting to the server, since; cleared once the context is ready
+    /// or fails for any reason but a timeout.
+    connecting_since: Option<Instant>,
+}
+
+impl Inner {
+    /// The listed sink a configured device name refers to (see
+    /// resolve_device).
+    fn sink_named(&self, wanted: &str) -> Option<&SinkEntry> {
+        let name = resolve_device(wanted, self.sinks.iter().map(|(_, e)| e.name.as_str()))?;
+        self.sinks.iter().map(|(_, e)| e).find(|e| e.name == name)
+    }
+
+    /// The listed capture device a configured name refers to.
+    fn source_named(&self, wanted: &str) -> Option<&SourceEntry> {
+        let name = resolve_device(wanted, self.sources.iter().map(|s| s.name.as_str()))?;
+        self.sources.iter().find(|s| s.name == name)
+    }
 }
 
 #[derive(Clone)]
@@ -260,6 +373,9 @@ impl PulseManager {
             config,
             ..Inner::default()
         };
+        // VST hosts a crashed earlier session left hanging would keep
+        // running (and holding their plugins) forever.
+        fx::reap_orphans();
         let rc = Rc::new(RefCell::new(inner));
         let weak = Rc::downgrade(&rc);
         rc.borrow_mut().fx.set_event_handler(move |ev| {
@@ -276,6 +392,17 @@ impl PulseManager {
                     // (chain gone → direct, VST host gone → chain only).
                     Self::rebuild_channel_inner(&rc, id);
                     Self::emit(&rc, AudioEvent::DevicesChanged);
+                    // The rack rows changed too (restarting, or given up
+                    // after repeated crashes): refresh an open effects
+                    // dialog.
+                    Self::emit(&rc, AudioEvent::VstChanged(id));
+                }
+                FxEvent::VstHostExited(id) => {
+                    // A replaced host is gone (its plugin state saved):
+                    // start its successor.
+                    if !rc.borrow().shutting_down {
+                        rc.borrow_mut().fx.launch_pending_vst(id);
+                    }
                 }
                 FxEvent::VstReply(id, line) => {
                     let outcome = rc.borrow_mut().fx.handle_vst_reply(id, &line);
@@ -318,7 +445,7 @@ impl PulseManager {
             inner.owned_modules.clear();
             inner.channels.clear();
             inner.mixes.clear();
-            inner.fx.shutdown_all();
+            let _ = inner.fx.shutdown_all();
             inner.outputs_deferred = false;
             for (_, s) in inner.peaks.drain() {
                 Self::drop_peak(&s);
@@ -328,6 +455,10 @@ impl PulseManager {
             inner.sink_inputs.clear();
             inner.source_outputs.clear();
             inner.refresh_queued = false;
+            inner.source_alsa_cards.clear();
+            inner.ping_sent = None;
+            inner.unanswered_since = None;
+            inner.connecting_since = Some(Instant::now());
             inner.context = None;
             inner.mainloop = None;
         }
@@ -367,6 +498,45 @@ impl PulseManager {
         Self::rebuild_channel_inner(&self.inner, id);
     }
 
+    /// Apply a change to a channel's effects. VST rack edits (add, remove,
+    /// reorder, enable) go to the running host live when the rest of the
+    /// channel's wiring stays as it is, so audio keeps flowing and the
+    /// other plugins are not reloaded; anything else rebuilds the channel.
+    pub fn apply_channel_effects(&self, id: u64) {
+        if !self.try_live_rack_edit(id) {
+            Self::rebuild_channel_inner(&self.inner, id);
+        }
+    }
+
+    fn try_live_rack_edit(&self, id: u64) -> bool {
+        // The catalog is only needed to compare the LV2 chain; never wait
+        // for the warm-up scan here.
+        if lv2::scan_pending() {
+            return false;
+        }
+        let mut inner = self.inner.borrow_mut();
+        let Some(cfg) = inner.config.borrow().channel(id).cloned() else {
+            return false;
+        };
+        let wired = inner
+            .channels
+            .get(&id)
+            .is_some_and(|rt| rt.vst_wired && rt.pending_wire.is_none());
+        if !wired || cfg.enabled_vsts().is_empty() || !inner.fx.vst_editable(id) {
+            return false;
+        }
+        let catalog = if cfg.effects.is_empty() {
+            None
+        } else {
+            lv2::catalog()
+        };
+        let conf = fx::chain_conf(id, &cfg, catalog.as_deref());
+        if !inner.fx.chain_is(id, conf.as_deref()) {
+            return false;
+        }
+        inner.fx.ensure_vst_host(id, &cfg)
+    }
+
     pub fn apply_channel_mix(&self, id: u64, mix: MixId) {
         Self::apply_channel_mix_inner(&self.inner, id, mix);
     }
@@ -384,6 +554,25 @@ impl PulseManager {
     /// interrupts audio elsewhere.
     pub fn apply_mixes(&self) {
         Self::reconcile_mixes(&self.inner);
+    }
+
+    /// Reload every loopback whose latency no longer matches the config:
+    /// after the base latency, low-latency monitoring or a channel's
+    /// lip-sync delay changed. Only the affected loopbacks are touched.
+    pub fn apply_latency(&self) {
+        Self::reconcile_latency(&self.inner);
+    }
+
+    /// Apply a channel's input conditioning (mapping, gain, balance,
+    /// polarity): live on its running filter chain when the chain already
+    /// has the right input mapping, otherwise by rewiring the channel.
+    pub fn apply_conditioning(&self, id: u64) {
+        Self::apply_conditioning_inner(&self.inner, id);
+    }
+
+    /// Point a channel's meter at its configured tap.
+    pub fn apply_meter_tap(&self, id: u64) {
+        Self::wire_meter(&self.inner, id);
     }
 
     /// Route a hardware-output mix to its configured (or the default) sink.
@@ -436,36 +625,39 @@ impl PulseManager {
     /// Unload everything we created on the server, then call `done`.
     pub fn shutdown(&self, done: Box<dyn Fn() + 'static>) {
         let rc = &self.inner;
-        let mods: Vec<u32> = {
+        let (mods, helpers) = {
             let mut inner = rc.borrow_mut();
             inner.shutting_down = true;
             inner.ready = false;
-            inner.fx.shutdown_all();
+            let helpers = inner.fx.shutdown_all();
             for (_, s) in inner.peaks.drain() {
                 Self::drop_peak(&s);
             }
-            inner.owned_modules.drain().collect()
+            (inner.owned_modules.drain().collect::<Vec<u32>>(), helpers)
         };
-        let Some(mut intro) = Self::introspect(rc) else {
-            done();
-            return;
+        // Done once the modules are unloaded and every effect helper has
+        // exited (they save plugin state on the way out; stragglers are
+        // killed after a grace period).
+        let intro = if mods.is_empty() {
+            None
+        } else {
+            Self::introspect(rc)
         };
-        if mods.is_empty() {
-            done();
-            return;
+        let pending = 1 + if intro.is_some() { mods.len() } else { 0 };
+        let remaining = Rc::new(Cell::new(pending));
+        let finish: Rc<dyn Fn()> = Rc::new(move || {
+            remaining.set(remaining.get().saturating_sub(1));
+            if remaining.get() == 0 {
+                done();
+            }
+        });
+        if let Some(mut intro) = intro {
+            for m in mods {
+                let finish = finish.clone();
+                let _ = intro.unload_module(m, move |_| finish());
+            }
         }
-        let remaining = Rc::new(Cell::new(mods.len()));
-        let done: Rc<dyn Fn()> = Rc::from(done);
-        for m in mods {
-            let remaining = remaining.clone();
-            let done = done.clone();
-            let _ = intro.unload_module(m, move |_| {
-                remaining.set(remaining.get().saturating_sub(1));
-                if remaining.get() == 0 {
-                    done();
-                }
-            });
-        }
+        fx::when_exited(helpers, move || finish());
     }
 
     // ---- Getters for the UI --------------------------------------------------
@@ -676,6 +868,66 @@ impl PulseManager {
             .cloned()
     }
 
+    // ---- Liveness and capture state for the Elgato Wave watchdog -------------
+
+    /// Send a cheap request to the server (unless one is in flight) so
+    /// `server_unresponsive_for` can tell a hung server from a quiet one.
+    /// libpulse gives up on a request after 30 s without calling back, so
+    /// an old unanswered probe is followed by a new one.
+    pub fn ping(&self) {
+        const RESEND: Duration = Duration::from_secs(20);
+        let Some(intro) = Self::introspect(&self.inner) else {
+            return;
+        };
+        {
+            let mut inner = self.inner.borrow_mut();
+            let now = Instant::now();
+            if inner.ping_sent.is_some_and(|t| now - t < RESEND) {
+                return;
+            }
+            inner.ping_sent = Some(now);
+            inner.unanswered_since.get_or_insert(now);
+        }
+        let weak = Rc::downgrade(&self.inner);
+        let _ = intro.get_server_info(move |_| {
+            if let Some(rc) = weak.upgrade() {
+                let mut inner = rc.borrow_mut();
+                inner.ping_sent = None;
+                inner.unanswered_since = None;
+            }
+        });
+    }
+
+    /// How long the server has left a request unanswered, or how long a
+    /// connection attempt has been hanging (or timed out). Zero while it
+    /// answers, and while there is no connection for any other reason.
+    pub fn server_unresponsive_for(&self) -> Duration {
+        let inner = self.inner.borrow();
+        [inner.unanswered_since, inner.connecting_since]
+            .into_iter()
+            .flatten()
+            .map(|t| t.elapsed())
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// ALSA cards of the hardware capture devices Crossfade's loopbacks are
+    /// currently recording from (their capture PCM must be running).
+    pub fn capturing_alsa_cards(&self) -> Vec<u32> {
+        let inner = self.inner.borrow();
+        let mut cards: Vec<u32> = inner
+            .channels
+            .values()
+            .flat_map(|rt| rt.sends.values().chain([&rt.input_loop]))
+            .filter(|l| l.sink_input.is_some())
+            .filter_map(|l| inner.source_outputs.get(&l.source_output?))
+            .filter_map(|so| inner.source_alsa_cards.get(&so.source).copied())
+            .collect();
+        cards.sort_unstable();
+        cards.dedup();
+        cards
+    }
+
     // ---- Internals -----------------------------------------------------------
 
     fn emit(rc: &Rc<RefCell<Inner>>, ev: AudioEvent) {
@@ -695,10 +947,44 @@ impl PulseManager {
     /// stream, and dispatching one into the freed closure after the Rust
     /// wrapper is gone crashes with a wild jump (observed as SIGSEGV in
     /// do_read/request_cb_proxy when a metered source vanishes mid-rebuild).
+    ///
+    /// A stream the server has not confirmed yet can't be disconnected
+    /// (libpulse refuses with BADSTATE), and simply dropping it would leave
+    /// an orphaned record stream on the server for the rest of the session
+    /// (lingering unlinked, see CAPTURE_STAY_PUT, or re-linking to its
+    /// device when that returns). Such a stream is disconnected as soon as
+    /// it is up; its state callback keeps it alive until then.
     fn drop_peak(stream: &Rc<RefCell<Stream>>) {
         let mut s = stream.borrow_mut();
         s.set_read_callback(None);
-        let _ = s.disconnect();
+        if s.get_state() != StreamState::Creating {
+            let _ = s.disconnect();
+            return;
+        }
+        let slot = Rc::new(RefCell::new(Some(stream.clone())));
+        s.set_state_callback(Some(Box::new(move || {
+            let Some(st) = slot.borrow().clone() else {
+                return;
+            };
+            let Ok(mut s) = st.try_borrow_mut() else {
+                return;
+            };
+            match s.get_state() {
+                StreamState::Unconnected | StreamState::Creating => return,
+                StreamState::Ready => {
+                    let _ = s.disconnect();
+                }
+                StreamState::Failed | StreamState::Terminated => {}
+            }
+            drop(s);
+            // Clearing the callback from inside itself would free the
+            // running closure; release the stream from an idle instead.
+            if let Some(st) = slot.borrow_mut().take() {
+                glib::idle_add_local_once(move || {
+                    st.borrow_mut().set_state_callback(None);
+                });
+            }
+        })));
     }
 
     fn introspect(
@@ -714,6 +1000,20 @@ impl PulseManager {
 
     fn on_state_change(rc: &Rc<RefCell<Inner>>) {
         let state = rc.borrow().context.as_ref().map(|c| c.get_state());
+        if matches!(state, Some(CtxState::Ready | CtxState::Failed | CtxState::Terminated)) {
+            let mut inner = rc.borrow_mut();
+            // A connection attempt that timed out keeps counting as an
+            // unresponsive server (see server_unresponsive_for).
+            let timed_out = inner.context.as_ref().is_some_and(|c| {
+                matches!(
+                    pulse::error::Code::try_from(c.errno()),
+                    Ok(pulse::error::Code::Timeout)
+                )
+            });
+            if !timed_out {
+                inner.connecting_since = None;
+            }
+        }
         match state {
             Some(CtxState::Ready) => Self::on_ready(rc),
             Some(CtxState::Failed) => {
@@ -998,7 +1298,165 @@ impl PulseManager {
                 }
             }
         }
+        // A mix that switched between microphone and hardware output
+        // changes which latency (and lip-sync delay) its sends need.
+        Self::reconcile_latency(rc);
         Self::schedule_refresh(rc);
+    }
+
+    /// Hand out a fresh loopback load-request token.
+    fn next_request(rc: &Rc<RefCell<Inner>>) -> u64 {
+        let mut inner = rc.borrow_mut();
+        inner.last_request += 1;
+        inner.last_request
+    }
+
+    /// See `apply_latency`. Sends and FX input loopbacks are reloaded in
+    /// place (the channel's sink, FX chain and other sends stay up). Device
+    /// loopbacks go through the same bounce as a capture device appearing:
+    /// torn down and recreated once the capture side runs again, so a
+    /// Wave XLR never sees its playback stream open first.
+    fn reconcile_latency(rc: &Rc<RefCell<Inner>>) {
+        struct Reload {
+            id: u64,
+            generation: u64,
+            /// (mix, source) of each send to recreate.
+            sends: Vec<(MixId, String)>,
+            /// (source, sink) of the FX input loopback.
+            input: Option<(String, String)>,
+        }
+        let (reloads, outputs, unload) = {
+            let mut inner = rc.borrow_mut();
+            if !inner.ready || inner.shutting_down {
+                return;
+            }
+            let config = inner.config.clone();
+            let cfg = config.borrow();
+            let monitoring = cfg.linux_audio.monitoring_latency_ms();
+            let mut unload = Vec::new();
+            let mut reloads = Vec::new();
+            for (&id, rt) in &mut inner.channels {
+                let mut r = Reload {
+                    id,
+                    generation: rt.generation,
+                    sends: Vec::new(),
+                    input: None,
+                };
+                for (&mix, l) in &mut rt.sends {
+                    // Empty target: never requested (parked channel).
+                    if l.target.is_empty() || l.latency == cfg.send_latency_ms(id, mix) {
+                        continue;
+                    }
+                    unload.extend(l.module.take());
+                    r.sends.push((mix, l.source_target.clone()));
+                }
+                let il = &mut rt.input_loop;
+                if !il.target.is_empty() && il.latency != monitoring {
+                    unload.extend(il.module.take());
+                    r.input = Some((il.source_target.clone(), il.target.clone()));
+                }
+                if !r.sends.is_empty() || r.input.is_some() {
+                    reloads.push(r);
+                }
+            }
+            let outputs: Vec<MixId> = inner
+                .mixes
+                .iter()
+                .filter(|(_, rt)| {
+                    (rt.out.module.is_some() || rt.out_pending) && rt.out_latency != monitoring
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            drop(cfg);
+            for m in &unload {
+                inner.owned_modules.remove(m);
+            }
+            (reloads, outputs, unload)
+        };
+        if let Some(mut intro) = Self::introspect(rc) {
+            for m in unload {
+                let _ = intro.unload_module(m, |_| {});
+            }
+        }
+        Self::bounce_outputs(rc, &outputs);
+        for r in reloads {
+            if let Some((source, sink)) = r.input {
+                Self::create_input_loopback(rc, r.id, r.generation, &source, &sink);
+            }
+            for (mix, source) in r.sends {
+                Self::create_send(rc, r.id, r.generation, &source, mix);
+            }
+        }
+        Self::schedule_refresh(rc);
+    }
+
+    /// See `apply_conditioning`.
+    fn apply_conditioning_inner(rc: &Rc<RefCell<Inner>>, id: u64) {
+        let live = {
+            let inner = rc.borrow();
+            let cfg = inner.config.borrow();
+            let (Some(c), Some(rt)) = (cfg.channel(id), inner.channels.get(&id)) else {
+                return;
+            };
+            if rt.pending_wire.is_none()
+                && rt.cond_map == Some(c.input_map)
+                && inner.fx.chain_running(id)
+            {
+                Some(fx::conditioning_params(c))
+            } else if rt.cond_map.is_some() || c.conditioning_active() {
+                // The chain must be (re)built with another mapping, or
+                // spawned in the first place.
+                None
+            } else {
+                // No chain, and none needed.
+                return;
+            }
+        };
+        match live {
+            Some(params) => rc.borrow().fx.set_params(id, &params),
+            None => Self::rebuild_channel_inner(rc, id),
+        }
+    }
+
+    /// Record what a freshly wired channel's meter can tap, then attach it.
+    fn set_meter_sources(
+        rc: &Rc<RefCell<Inner>>,
+        id: u64,
+        generation_id: u64,
+        input: &str,
+        post: &str,
+    ) {
+        {
+            let mut inner = rc.borrow_mut();
+            let Some(rt) = inner.channels.get_mut(&id).filter(|rt| rt.generation == generation_id)
+            else {
+                return;
+            };
+            rt.meter_input = Some(input.to_string());
+            rt.meter_post = Some(post.to_string());
+        }
+        Self::wire_meter(rc, id);
+    }
+
+    /// (Re)attach a channel's meter to the tap its config asks for. The
+    /// post-fader tap meters the post-effects signal; the peak callback
+    /// scales it by the Monitor send's gain.
+    fn wire_meter(rc: &Rc<RefCell<Inner>>, id: u64) {
+        let source = {
+            let inner = rc.borrow();
+            let tap = inner.config.borrow().channel(id).map(|c| c.meter_tap);
+            let Some(rt) = inner.channels.get(&id) else {
+                return;
+            };
+            match tap {
+                Some(MeterTap::Input) => rt.meter_input.clone(),
+                Some(MeterTap::PostEffects | MeterTap::PostFader) => rt.meter_post.clone(),
+                None => None,
+            }
+        };
+        if let Some(source) = source {
+            Self::create_peak(rc, LevelTarget::Channel(id), &source);
+        }
     }
 
     /// A mix created at runtime got its bus: add its output stage, meter
@@ -1190,7 +1648,7 @@ impl PulseManager {
     /// deferral early, which merely restores the playback-first order.
     fn outputs_defer_timeout(rc: &Rc<RefCell<Inner>>) {
         let weak = Rc::downgrade(rc);
-        glib::timeout_add_local_once(std::time::Duration::from_secs(8), move || {
+        glib::timeout_add_local_once(OUTPUT_HOLD, move || {
             let Some(rc) = weak.upgrade() else {
                 return;
             };
@@ -1275,8 +1733,16 @@ impl PulseManager {
         };
         let weak = Rc::downgrade(rc);
         let acc: Rc<RefCell<Vec<SourceEntry>>> = Rc::default();
+        let alsa: Rc<RefCell<HashMap<u32, u32>>> = Rc::default();
         let _ = intro.get_source_info_list(move |res| match res {
             ListResult::Item(s) => {
+                if let Some(card) = s
+                    .proplist
+                    .get_str("alsa.card")
+                    .and_then(|c| c.parse().ok())
+                {
+                    alsa.borrow_mut().insert(s.index, card);
+                }
                 if let Some(name) = s.name.as_ref() {
                     let name = name.to_string();
                     acc.borrow_mut().push(SourceEntry {
@@ -1299,7 +1765,11 @@ impl PulseManager {
                 let Some(rc) = weak.upgrade() else {
                     return;
                 };
-                rc.borrow_mut().sources = acc.take();
+                {
+                    let mut inner = rc.borrow_mut();
+                    inner.sources = acc.take();
+                    inner.source_alsa_cards = alsa.take();
+                }
                 Self::refresh_sink_inputs(&rc);
             }
         });
@@ -1368,6 +1838,8 @@ impl PulseManager {
 
     /// Reconciliation pass run once a refresh cycle has landed all lists.
     fn finish_refresh(rc: &Rc<RefCell<Inner>>) {
+        Self::drop_orphaned_outputs(rc);
+        Self::park_vanished_sources(rc);
         Self::check_pending_sources(rc);
         Self::match_pending_loopbacks(rc);
         Self::reconcile_apps(rc);
@@ -1395,7 +1867,7 @@ impl PulseManager {
                         // appeared after the output fell back to another
                         // sink.
                         let retarget = device.as_ref().is_some_and(|d| {
-                            *d != rt.out.target && inner.sinks.iter().any(|(_, e)| &e.name == d)
+                            inner.sink_named(d).is_some_and(|e| e.name != rt.out.target)
                         });
                         (rt.out.module.is_none() || retarget).then_some(m.id)
                     })
@@ -1403,9 +1875,123 @@ impl PulseManager {
             }
         };
         for mix in outputs {
-            Self::setup_mix_output_inner(rc, mix);
+            if !Self::output_held(rc, mix) {
+                Self::setup_mix_output_inner(rc, mix);
+            }
         }
         Self::emit(rc, AudioEvent::DevicesChanged);
+    }
+
+    /// Hold a hardware-output mix's device loopback back while a capture
+    /// device on its target's card is not capturing yet — parked because
+    /// only the card's playback side is listed so far, or still being wired
+    /// (e.g. waiting for the channel's VST rack). The startup deferral and
+    /// check_pending_sources' bounce only cover device loopbacks being torn
+    /// down; this also covers creating one for the first time, which is
+    /// what happens when a Wave is plugged in while Crossfade runs and
+    /// wedges its firmware if playback opens first. Mixes playing on other
+    /// cards are unaffected. Gives up after OUTPUT_HOLD.
+    fn output_held(rc: &Rc<RefCell<Inner>>, mix: MixId) -> bool {
+        let (held, arm) = {
+            let mut inner = rc.borrow_mut();
+            let blocked = Self::output_target(&inner, mix)
+                .is_some_and(|t| Self::capture_pending_on_card(&inner, &t));
+            let Some(rt) = inner.mixes.get_mut(&mix) else {
+                return false;
+            };
+            match (blocked, rt.hold_since) {
+                (false, _) => (false, false),
+                (true, None) => {
+                    rt.hold_since = Some(Instant::now());
+                    (true, true)
+                }
+                (true, Some(since)) => (since.elapsed() < OUTPUT_HOLD, false),
+            }
+        };
+        if arm {
+            let weak = Rc::downgrade(rc);
+            glib::timeout_add_local_once(OUTPUT_HOLD, move || {
+                if let Some(rc) = weak.upgrade() {
+                    Self::schedule_refresh(&rc);
+                }
+            });
+        }
+        held
+    }
+
+    /// Sink a hardware-output mix plays on: its configured device when
+    /// present, else the default sink unless that is one of our own. `None`
+    /// for a microphone mix.
+    fn output_target(inner: &Inner, mix: MixId) -> Option<String> {
+        let cfg = inner.config.borrow();
+        let Some(MixKind::Output { device }) = cfg.mix(mix).map(|m| &m.kind) else {
+            return None;
+        };
+        device
+            .as_ref()
+            .and_then(|d| inner.sink_named(d).map(|e| e.name.clone()))
+            .or_else(|| {
+                inner
+                    .default_sink
+                    .clone()
+                    .filter(|d| !d.starts_with(OWN_PREFIX))
+            })
+    }
+
+    /// Whether `sink` and `source` belong to the same sound card: by card
+    /// index when both are listed, else by ALSA device name.
+    fn same_card(inner: &Inner, sink: &str, source: &str) -> bool {
+        let sink_card = inner
+            .sinks
+            .iter()
+            .find(|(_, e)| e.name == sink)
+            .and_then(|(_, e)| e.card);
+        let source_card = inner
+            .sources
+            .iter()
+            .find(|s| s.name == source)
+            .and_then(|s| s.card);
+        match (sink_card, source_card) {
+            (Some(a), Some(b)) => a == b,
+            _ => device_stem(sink).is_some_and(|s| device_stem(source) == Some(s)),
+        }
+    }
+
+    /// Some `Source` channel captures from the same card as `sink` but has
+    /// no running capture loopback on that device yet.
+    fn capture_pending_on_card(inner: &Inner, sink: &str) -> bool {
+        let cfg = inner.config.borrow();
+        cfg.channels.iter().any(|c| {
+            let Some(Assignment::Source { name }) = &c.assignment else {
+                return false;
+            };
+            // The device as listed (it may carry a ".N" dedup suffix).
+            let name = inner
+                .source_named(name)
+                .map_or(name.as_str(), |s| s.name.as_str());
+            if !Self::same_card(inner, sink, name) {
+                return false;
+            }
+            let capturing = inner.channels.get(&c.id).is_some_and(|rt| {
+                rt.pending_source.is_none()
+                    && rt.sends.values().chain([&rt.input_loop]).any(|l| {
+                        // Attached to the device itself, not merely
+                        // created (WirePlumber may have moved it away).
+                        l.source_target == name
+                            && l.sink_input.is_some()
+                            && l
+                                .source_output
+                                .and_then(|so| inner.source_outputs.get(&so))
+                                .is_some_and(|e| {
+                                    inner
+                                        .sources
+                                        .iter()
+                                        .any(|s| s.index == e.source && s.name == name)
+                                })
+                    })
+            });
+            !capturing
+        })
     }
 
     /// Every `Source` channel either has its capture loopback running or is
@@ -1429,32 +2015,47 @@ impl PulseManager {
     /// card, tear its loopback down first and let the deferral logic
     /// recreate it once the capture loopbacks run: the Wave's firmware
     /// delivers a silent mic when its playback stream is opened before its
-    /// capture stream.
+    /// capture stream. An Elgato Wave is only wired once it has been listed
+    /// for WAVE_SETTLE.
     fn check_pending_sources(rc: &Rc<RefCell<Inner>>) {
-        let (ready_ids, bounce) = {
+        let (ready_ids, bounce, first_seen, gone) = {
             let inner = rc.borrow();
             if !inner.ready || inner.shutting_down {
                 return;
             }
             let mut ids = Vec::new();
+            let mut first_seen = Vec::new();
+            let mut gone = Vec::new();
             let mut cards = Vec::new();
             for (&id, rt) in &inner.channels {
                 let Some(p) = &rt.pending_source else {
                     continue;
                 };
-                if let Some(s) = inner.sources.iter().find(|s| &s.name == p) {
-                    ids.push(id);
-                    if s.card.is_some() {
-                        cards.push(s.card);
+                let Some(s) = inner.source_named(p) else {
+                    // Vanished again while settling: start over when it
+                    // returns.
+                    if rt.source_seen.is_some() {
+                        gone.push(id);
                     }
+                    continue;
+                };
+                if is_elgato_wave(&s.name, &s.description) {
+                    match rt.source_seen {
+                        None => {
+                            first_seen.push(id);
+                            continue;
+                        }
+                        Some(seen) if seen.elapsed() < WAVE_SETTLE => continue,
+                        Some(_) => {}
+                    }
+                }
+                ids.push(id);
+                if s.card.is_some() {
+                    cards.push(s.card);
                 }
             }
             let on_card = |t: &String| {
-                let tc = inner
-                    .sinks
-                    .iter()
-                    .find(|(_, e)| &e.name == t)
-                    .and_then(|(_, e)| e.card);
+                let tc = inner.sink_named(t).and_then(|e| e.card);
                 tc.is_some() && cards.contains(&tc)
             };
             let bounce: Vec<MixId> = if ids.is_empty() {
@@ -1477,39 +2078,134 @@ impl PulseManager {
                     })
                     .collect()
             };
-            (ids, bounce)
+            (ids, bounce, first_seen, gone)
         };
-        if ready_ids.is_empty() {
-            return;
-        }
-        if !bounce.is_empty() {
-            let old: Vec<u32> = {
-                let mut inner = rc.borrow_mut();
-                inner.outputs_deferred = true;
-                let mut old = Vec::new();
-                for mix in bounce {
-                    let Some(rt) = inner.mixes.get_mut(&mix) else {
-                        continue;
-                    };
-                    rt.out_generation += 1;
-                    rt.out_pending = false;
-                    old.extend(rt.out.module.take());
-                    rt.out.sink_input = None;
-                    rt.out.source_output = None;
+        if !first_seen.is_empty() || !gone.is_empty() {
+            let mut inner = rc.borrow_mut();
+            let now = Instant::now();
+            for id in &gone {
+                if let Some(rt) = inner.channels.get_mut(id) {
+                    rt.source_seen = None;
                 }
-                for m in &old {
-                    inner.owned_modules.remove(m);
-                }
-                old
-            };
-            Self::outputs_defer_timeout(rc);
-            if let Some(mut intro) = Self::introspect(rc) {
-                for m in old {
-                    let _ = intro.unload_module(m, |_| {});
+            }
+            for id in &first_seen {
+                if let Some(rt) = inner.channels.get_mut(id) {
+                    rt.source_seen = Some(now);
                 }
             }
         }
+        if !first_seen.is_empty() {
+            let weak = Rc::downgrade(rc);
+            glib::timeout_add_local_once(WAVE_SETTLE, move || {
+                if let Some(rc) = weak.upgrade() {
+                    Self::schedule_refresh(&rc);
+                }
+            });
+        }
+        if ready_ids.is_empty() {
+            return;
+        }
+        Self::bounce_outputs(rc, &bounce);
         for id in ready_ids {
+            Self::rebuild_channel_inner(rc, id);
+        }
+    }
+
+    /// Tear down the device loopbacks of these hardware-output mixes and
+    /// defer them until the capture loopbacks run again (capture-before-
+    /// playback, see `outputs_deferred`); finish_refresh recreates them.
+    fn bounce_outputs(rc: &Rc<RefCell<Inner>>, mixes: &[MixId]) {
+        if mixes.is_empty() {
+            return;
+        }
+        rc.borrow_mut().outputs_deferred = true;
+        Self::outputs_defer_timeout(rc);
+        Self::unload_outputs(rc, mixes);
+    }
+
+    /// Unload the device loopbacks of these hardware-output mixes;
+    /// finish_refresh recreates them (through output_held).
+    fn unload_outputs(rc: &Rc<RefCell<Inner>>, mixes: &[MixId]) {
+        if mixes.is_empty() {
+            return;
+        }
+        let old: Vec<u32> = {
+            let mut inner = rc.borrow_mut();
+            let mut old = Vec::new();
+            for mix in mixes {
+                let Some(rt) = inner.mixes.get_mut(mix) else {
+                    continue;
+                };
+                rt.out_generation += 1;
+                rt.out_pending = false;
+                old.extend(rt.out.module.take());
+                rt.out.sink_input = None;
+                rt.out.source_output = None;
+            }
+            for m in &old {
+                inner.owned_modules.remove(m);
+            }
+            old
+        };
+        if let Some(mut intro) = Self::introspect(rc) {
+            for m in old {
+                let _ = intro.unload_module(m, |_| {});
+            }
+        }
+    }
+
+    /// Drop the device loopback of every hardware-output mix whose device
+    /// left the server. The loopback outlives an unplug, and WirePlumber
+    /// re-links its playback the instant the device returns — together
+    /// with the channel's capture, which wedges a Wave's firmware.
+    /// Recreating it instead runs through output_held, which waits for
+    /// capture first.
+    fn drop_orphaned_outputs(rc: &Rc<RefCell<Inner>>) {
+        let orphaned: Vec<MixId> = {
+            let inner = rc.borrow();
+            inner
+                .mixes
+                .iter()
+                .filter(|(_, rt)| {
+                    rt.out.module.is_some()
+                        && !rt.out.target.is_empty()
+                        && !inner.sinks.iter().any(|(_, e)| e.name == rt.out.target)
+                })
+                .map(|(&id, _)| id)
+                .collect()
+        };
+        Self::unload_outputs(rc, &orphaned);
+    }
+
+    /// Park `Source` channels whose capture device left the server, so
+    /// check_pending_sources wires them afresh when it returns. Left alone,
+    /// their loopbacks would be re-linked by WirePlumber the instant the
+    /// device re-appears — too early for a Wave's firmware (see
+    /// WAVE_SETTLE) and racing the output mixes' playback.
+    fn park_vanished_sources(rc: &Rc<RefCell<Inner>>) {
+        let ids: Vec<u64> = {
+            let inner = rc.borrow();
+            if !inner.ready || inner.shutting_down {
+                return;
+            }
+            let cfg = inner.config.borrow();
+            cfg.channels
+                .iter()
+                .filter(|c| {
+                    let Some(Assignment::Source { name }) = &c.assignment else {
+                        return false;
+                    };
+                    inner
+                        .channels
+                        .get(&c.id)
+                        .is_some_and(|rt| rt.pending_source.is_none())
+                        && inner.source_named(name).is_none()
+                })
+                .map(|c| c.id)
+                .collect()
+        };
+        for id in ids {
+            // Finds the device absent and parks the channel.
             Self::rebuild_channel_inner(rc, id);
         }
     }
@@ -1605,15 +2301,38 @@ impl PulseManager {
                 }
             }
         }
+        // Capture first: a playback stream moved back onto a card whose
+        // capture stream is being moved back in the same pass (a re-plugged
+        // Wave) waits for the next refresh, which re-detects the drift once
+        // capture is attached again.
+        let held_sinks = {
+            let inner = rc.borrow();
+            let before = moves.sinks.len();
+            moves.sinks.retain(|(_, sink)| {
+                !moves
+                    .sources
+                    .iter()
+                    .any(|(_, source)| Self::same_card(&inner, sink, source))
+            });
+            moves.sinks.len() != before
+        };
         if (!moves.sinks.is_empty() || !moves.sources.is_empty())
             && let Some(mut intro) = Self::introspect(rc) {
-                for (si, sink) in moves.sinks {
-                    let _ = intro.move_sink_input_by_name(si, &sink, None);
-                }
                 for (so, source) in moves.sources {
                     let _ = intro.move_source_output_by_name(so, &source, None);
                 }
+                for (si, sink) in moves.sinks {
+                    let _ = intro.move_sink_input_by_name(si, &sink, None);
+                }
             }
+        if held_sinks {
+            let weak = Rc::downgrade(rc);
+            glib::timeout_add_local_once(Duration::from_millis(500), move || {
+                if let Some(rc) = weak.upgrade() {
+                    Self::schedule_refresh(&rc);
+                }
+            });
+        }
         for (id, mix) in applies {
             Self::apply_channel_mix_inner(rc, id, mix);
         }
@@ -1728,13 +2447,16 @@ impl PulseManager {
         source_names: &HashMap<u32, &str>,
         moves: &mut DriftMoves,
     ) -> bool {
+        // The device may have come back under a ".N" dedup name, which a
+        // capture stream left unlinked by its disconnect (CAPTURE_STAY_PUT)
+        // would never find by itself.
         if !l.source_target.is_empty()
             && let Some(so) = l.source_output
             && let Some(entry) = inner.source_outputs.get(&so)
-            && source_names.get(&entry.source).copied() != Some(l.source_target.as_str())
-            && inner.sources.iter().any(|s| s.name == l.source_target)
+            && let Some(target) = inner.source_named(&l.source_target)
+            && source_names.get(&entry.source).copied() != Some(target.name.as_str())
         {
-            moves.sources.push((so, l.source_target.clone()));
+            moves.sources.push((so, target.name.clone()));
         }
         let Some(si) = l.sink_input else {
             return false;
@@ -1847,7 +2569,12 @@ impl PulseManager {
             let generation_id = rt.generation;
             rt.pending_wire = None;
             rt.pending_source = None;
+            rt.source_seen = None;
             rt.wired_source = None;
+            rt.cond_map = None;
+            rt.meter_input = None;
+            rt.meter_post = None;
+            rt.vst_wired = false;
             let mut to_unload: Vec<u32> = rt.sends.values().filter_map(|l| l.module).collect();
             rt.sends.clear();
             if let Some(m) = rt.input_loop.module.take() {
@@ -1899,9 +2626,9 @@ impl PulseManager {
                 inner.fx.kill_vst(id);
             }
             Some(Assignment::Source { name }) => {
-                let present = rc.borrow().sources.iter().any(|s| s.name == name);
-                if present {
-                    Self::wire_channel_input(rc, id, generation_id, &name);
+                let present = rc.borrow().source_named(&name).map(|s| s.name.clone());
+                if let Some(actual) = present {
+                    Self::wire_channel_input(rc, id, generation_id, &actual);
                 } else {
                     // Not on the server (yet): USB mics can enumerate
                     // seconds after login. Park the channel;
@@ -2018,7 +2745,7 @@ impl PulseManager {
                 inner.fx.kill_vst(id);
             }
             Self::create_channel_loopbacks(rc, id, generation_id, source);
-            Self::create_peak(rc, LevelTarget::Channel(id), source);
+            Self::set_meter_sources(rc, id, generation_id, source, source);
             return;
         };
         let use_vst = {
@@ -2033,6 +2760,8 @@ impl PulseManager {
                     source: source.to_string(),
                     use_vst,
                 });
+                // Every chain starts with the conditioning stage.
+                rt.cond_map = Some(channel_cfg.input_map);
             }
             use_vst
         };
@@ -2149,10 +2878,14 @@ impl PulseManager {
                     continue;
                 }
                 rt.pending_wire = None;
+                rt.vst_wired = r.use_vst;
             }
             if r.direct {
+                if let Some(rt) = rc.borrow_mut().channels.get_mut(&r.id) {
+                    rt.cond_map = None;
+                }
                 Self::create_channel_loopbacks(rc, r.id, r.generation, &r.source);
-                Self::create_peak(rc, LevelTarget::Channel(r.id), &r.source);
+                Self::set_meter_sources(rc, r.id, r.generation, &r.source, &r.source);
                 continue;
             }
             let bridge_in = if r.use_vst {
@@ -2163,7 +2896,7 @@ impl PulseManager {
             let post = fx::chain_source_name(r.id);
             Self::create_input_loopback(rc, r.id, r.generation, &r.source, &bridge_in);
             Self::create_channel_loopbacks(rc, r.id, r.generation, &post);
-            Self::create_peak(rc, LevelTarget::Channel(r.id), &post);
+            Self::set_meter_sources(rc, r.id, r.generation, &r.source, &post);
             if r.use_vst {
                 rc.borrow_mut().fx.start_vst_links(r.id);
             }
@@ -2182,9 +2915,22 @@ impl PulseManager {
             return;
         };
         let tag = format!("Crossfade ch{id} fx-in");
-        let args = loopback_args(source, sink, &tag);
-        let sink = sink.to_string();
-        let source = source.to_string();
+        // On the way to every mix, hardware outputs included: it runs at
+        // the monitoring latency.
+        let latency = rc.borrow().config.borrow().linux_audio.monitoring_latency_ms();
+        let args = loopback_args(source, sink, &tag, latency);
+        // Registered right away (like a send) so a reload can find and
+        // supersede a load still in flight.
+        let request = Self::next_request(rc);
+        if let Some(rt) = rc.borrow_mut().channels.get_mut(&id) {
+            rt.input_loop = Loopback {
+                target: sink.to_string(),
+                source_target: source.to_string(),
+                latency,
+                request,
+                ..Loopback::default()
+            };
+        }
         let weak = Rc::downgrade(rc);
         let _ = intro.load_module("module-loopback", &args, move |idx| {
             let Some(rc) = weak.upgrade() else {
@@ -2198,7 +2944,9 @@ impl PulseManager {
                 inner
                     .channels
                     .get(&id)
-                    .is_none_or(|rt| rt.generation != generation_id)
+                    .is_none_or(|rt| {
+                        rt.generation != generation_id || rt.input_loop.request != request
+                    })
                     || inner.shutting_down
             };
             if stale {
@@ -2211,12 +2959,7 @@ impl PulseManager {
                 let mut inner = rc.borrow_mut();
                 inner.owned_modules.insert(idx);
                 if let Some(rt) = inner.channels.get_mut(&id) {
-                    rt.input_loop = Loopback {
-                        module: Some(idx),
-                        target: sink.clone(),
-                        source_target: source.clone(),
-                        ..Loopback::default()
-                    };
+                    rt.input_loop.module = Some(idx);
                 }
             }
             Self::apply_new_loopback(&rc, LoopbackRef::Input(id), idx);
@@ -2259,14 +3002,36 @@ impl PulseManager {
         };
         let sink = bus_sink_name(mix);
         let tag = format!("Crossfade ch{id} {}", mix_tag(mix));
-        let args = loopback_args(source, &sink, &tag);
+        let latency = rc.borrow().config.borrow().send_latency_ms(id, mix);
+        let args = loopback_args(source, &sink, &tag, latency);
         // Mark the load as in flight (a non-empty target with no module):
         // mix_bus_ready uses this to avoid double-creating a send whose
-        // module callback has not landed yet.
-        if let Some(rt) = rc.borrow_mut().channels.get_mut(&id) {
-            rt.sends.entry(mix).or_default().target = sink.clone();
+        // module callback has not landed yet. A send reloaded meanwhile
+        // (new latency) replaces the entry and with it the request token.
+        let request = Self::next_request(rc);
+        let replaced = {
+            let mut inner = rc.borrow_mut();
+            let old = inner.channels.get_mut(&id).and_then(|rt| {
+                rt.sends.insert(
+                    mix,
+                    Loopback {
+                        target: sink.clone(),
+                        source_target: source.to_string(),
+                        latency,
+                        request,
+                        ..Loopback::default()
+                    },
+                )
+            });
+            let module = old.and_then(|l| l.module);
+            if let Some(m) = module {
+                inner.owned_modules.remove(&m);
+            }
+            module
+        };
+        if let Some(m) = replaced {
+            let _ = intro.unload_module(m, |_| {});
         }
-        let source = source.to_string();
         let weak = Rc::downgrade(rc);
         let _ = intro.load_module("module-loopback", &args, move |idx| {
             let Some(rc) = weak.upgrade() else {
@@ -2285,6 +3050,9 @@ impl PulseManager {
                     // The mix may have been removed (and its bus unloaded)
                     // while this load was in flight.
                     || !inner.mixes.contains_key(&mix)
+                    // Or the send was reloaded with another latency.
+                    || inner.channels.get(&id).and_then(|rt| rt.sends.get(&mix))
+                        .is_none_or(|l| l.request != request)
             };
             if stale {
                 Self::unload_stale(&rc, idx);
@@ -2293,16 +3061,8 @@ impl PulseManager {
             {
                 let mut inner = rc.borrow_mut();
                 inner.owned_modules.insert(idx);
-                if let Some(rt) = inner.channels.get_mut(&id) {
-                    rt.sends.insert(
-                        mix,
-                        Loopback {
-                            module: Some(idx),
-                            target: sink.clone(),
-                            source_target: source.clone(),
-                            ..Loopback::default()
-                        },
-                    );
+                if let Some(l) = inner.channels.get_mut(&id).and_then(|rt| rt.sends.get_mut(&mix)) {
+                    l.module = Some(idx);
                 }
             }
             Self::apply_new_loopback(&rc, LoopbackRef::Send(id, mix), idx);
@@ -2319,24 +3079,13 @@ impl PulseManager {
             if !inner.ready || inner.shutting_down {
                 return;
             }
-            let device = match inner.config.borrow().mix(mix).map(|m| &m.kind) {
-                Some(MixKind::Output { device }) => Some(device.clone()),
-                _ => None,
-            };
             // Not (or no longer) a hardware output.
-            let Some(device) = device else {
+            if !inner.config.borrow().mix(mix).is_some_and(MixConfig::is_output) {
                 return;
-            };
+            }
             // An explicit (re)route means the user wants to hear it now.
             inner.outputs_deferred = false;
-            let target = device
-                .filter(|d| inner.sinks.iter().any(|(_, e)| &e.name == d))
-                .or_else(|| {
-                    inner
-                        .default_sink
-                        .clone()
-                        .filter(|d| !d.starts_with(OWN_PREFIX))
-                });
+            let target = Self::output_target(&inner, mix);
             let Some(rt) = inner.mixes.get_mut(&mix) else {
                 return;
             };
@@ -2345,6 +3094,7 @@ impl PulseManager {
             }
             rt.out_generation += 1;
             rt.out_pending = false;
+            rt.hold_since = None;
             let old = rt.out.module.take();
             rt.out.sink_input = None;
             rt.out.source_output = None;
@@ -2367,7 +3117,11 @@ impl PulseManager {
             rt.out_pending = true;
         }
         let tag = format!("Crossfade {}-out", mix_tag(mix));
-        let args = loopback_args(&bus_monitor(mix), &target, &tag);
+        let latency = rc.borrow().config.borrow().linux_audio.monitoring_latency_ms();
+        if let Some(rt) = rc.borrow_mut().mixes.get_mut(&mix) {
+            rt.out_latency = latency;
+        }
+        let args = loopback_args(&bus_monitor(mix), &target, &tag, latency);
         let weak = Rc::downgrade(rc);
         let _ = intro.load_module("module-loopback", &args, move |idx| {
             let Some(rc) = weak.upgrade() else {
@@ -2529,6 +3283,10 @@ impl PulseManager {
             let _ = props.set_str("media.name", &name);
             let _ = props.set_str("state.restore-props", "false");
             let _ = props.set_str("state.restore-target", "false");
+            // Like the loopbacks' capture side (CAPTURE_STAY_PUT): a meter
+            // whose device vanished must read silence, not another mic.
+            let _ = props.set_str("node.dont-fallback", "true");
+            let _ = props.set_str("node.linger", "true");
             match Stream::new_with_proplist(ctx, &name, &spec, None, &mut props) {
                 Some(s) => s,
                 None => return,
@@ -2572,9 +3330,20 @@ impl PulseManager {
                 }
                 if got_data
                     && let Some(rc) = weak_inner.upgrade() {
+                        // Post-fader channel meters: scale by the send.
+                        let gain = match target {
+                            LevelTarget::Channel(id) => rc
+                                .try_borrow()
+                                .ok()
+                                .and_then(|inner| {
+                                    inner.config.try_borrow().ok().map(|c| c.meter_gain(id))
+                                })
+                                .unwrap_or(1.0),
+                            LevelTarget::Mix(_) => 1.0,
+                        };
                         let levels = peaks[..n]
                             .iter()
-                            .map(|p| f64::from(p.clamp(0.0, 1.0)))
+                            .map(|p| (f64::from(*p) * gain).clamp(0.0, 1.0))
                             .collect();
                         Self::emit(&rc, AudioEvent::Level(target, levels));
                     }
@@ -2599,5 +3368,45 @@ impl PulseManager {
         if ok {
             rc.borrow_mut().peaks.insert(target, stream);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{device_stem, resolve_device};
+
+    #[test]
+    fn resolve_device_accepts_wireplumbers_dedup_suffix() {
+        let out = "alsa_output.usb-Elgato_Systems_Elgato_Wave_XLR_DS30M2A03783-00.analog-stereo";
+        let dup = "alsa_output.usb-Elgato_Systems_Elgato_Wave_XLR_DS30M2A03783-00.analog-stereo.2";
+        assert_eq!(resolve_device(out, [dup]), Some(dup));
+        // The exact name wins over a suffixed one, whatever the order.
+        assert_eq!(resolve_device(out, [dup, out]), Some(out));
+        // Only a pure numeric suffix counts.
+        assert_eq!(resolve_device(out, [format!("{out}-x").as_str()]), None);
+        assert_eq!(resolve_device(out, [format!("{out}.").as_str()]), None);
+        assert_eq!(resolve_device(out, [format!("{out}.monitor").as_str()]), None);
+        assert_eq!(resolve_device(out, ["Crossfade_Monitor"]), None);
+    }
+
+    #[test]
+    fn device_stem_pairs_a_cards_sinks_and_sources() {
+        let out = "alsa_output.usb-Elgato_Systems_Elgato_Wave_XLR_DS30M2A03783-00.analog-stereo";
+        let mic = "alsa_input.usb-Elgato_Systems_Elgato_Wave_XLR_DS30M2A03783-00.mono-fallback";
+        assert_eq!(device_stem(out), Some("usb-Elgato_Systems_Elgato_Wave_XLR_DS30M2A03783-00"));
+        assert_eq!(device_stem(out), device_stem(mic));
+        // Dots inside the card part (PCI addresses) stay with the stem.
+        assert_eq!(
+            device_stem("alsa_input.pci-0000_0b_00.4.analog-stereo"),
+            Some("pci-0000_0b_00.4")
+        );
+        assert_ne!(
+            device_stem("alsa_output.pci-0000_0b_00.4.iec958-stereo"),
+            device_stem(mic)
+        );
+        // A re-enumerated sink keeps pairing with its card's source.
+        assert_eq!(device_stem(&format!("{out}.2")), device_stem(mic));
+        assert_eq!(device_stem("Crossfade_Monitor"), None);
+        assert_eq!(device_stem("bluez_output.AA_BB.1"), None);
     }
 }

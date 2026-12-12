@@ -228,6 +228,7 @@ impl ChannelStrip {
             .build();
         color.add_css_class("flat");
         color.add_css_class("color-chip");
+        color.set_hexpand(true);
         color.set_child(Some(&color_swatch));
 
         // Applies a pick: updates the swatch and notifies the handler.
@@ -310,13 +311,28 @@ impl ChannelStrip {
         pop_box.append(&actions);
         popover.set_child(Some(&pop_box));
 
+        // Channel settings (input conditioning, delay, meter) open from a
+        // button beside the color bar: both are properties of the channel.
+        let settings = gtk::Button::builder()
+            .icon_name("emblem-system-symbolic")
+            .tooltip_text("Channel Settings")
+            .action_name("win.channel-settings")
+            .action_target(&id.to_variant())
+            .valign(gtk::Align::Center)
+            .build();
+        settings.add_css_class("flat");
+        settings.add_css_class("strip-settings");
+        let color_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        color_row.append(&color);
+        color_row.append(&settings);
+
         let input = InputPicker::new();
 
         let level = meter_pair();
 
         let link = gtk::ToggleButton::builder()
             .icon_name("insert-link-symbolic")
-            .tooltip_text("Link the faders: moving one moves every mix")
+            .tooltip_text("Link the faders: moving one moves the others")
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Center)
             .build();
@@ -327,7 +343,7 @@ impl ChannelStrip {
         faders.set_vexpand(true);
 
         root.append(&header);
-        root.append(&color);
+        root.append(&color_row);
         root.append(&input.root);
         root.append(&level.root);
         root.append(&faders);
@@ -603,7 +619,8 @@ impl ChannelStrip {
         sends
     }
 
-    /// Tint the FX button while the channel processes through effects.
+    /// Tint the FX button while the channel processes through effects;
+    /// bypassed effects leave it untinted and say so in the tooltip.
     pub fn update_fx_indicator(&self, c: &ChannelConfig) {
         let lv2 = if cfg!(target_os = "linux") {
             c.effects.iter().filter(|e| e.enabled).count()
@@ -625,7 +642,11 @@ impl ChannelStrip {
             parts.push(format!("{lv2} LV2"));
         }
         if !parts.is_empty() {
-            tip = format!("Effects ({} active)", parts.join(" + "));
+            tip = if c.effects_bypassed {
+                format!("Effects ({} bypassed)", parts.join(" + "))
+            } else {
+                format!("Effects ({} active)", parts.join(" + "))
+            };
         }
         self.fx.set_tooltip_text(Some(&tip));
     }

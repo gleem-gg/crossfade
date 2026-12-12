@@ -40,13 +40,13 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 
 use self::devices::{Devices, Endpoint};
 use self::driver::{DriverRole, MAX_MICS, MAX_SLOTS};
-use self::engine::{Command, Engine, EngineEvent, InputSpec, MixOut};
+use self::engine::{Command, Engine, EngineEvent, InputSpec, MixOut, Processing};
 use self::fxhost::{Ensure, FxHosts, HostEvent};
 pub use self::fxhost::probe as probe_vst;
 use self::policy::AppRouting;
 use self::sessions::Sessions;
 use super::{AudioEvent, MixId, SinkEntry, SourceEntry, is_elgato_wave, is_wave_xlr};
-use crate::config::{self, Assignment, Config, MixKind};
+use crate::config::{self, Assignment, Config, InputMap, MeterTap, MixKind};
 
 /// Sources that record a render endpoint ("monitors") are named with this
 /// prefix in front of the endpoint id.
@@ -244,7 +244,12 @@ impl WasapiManager {
         for ev in events {
             match ev {
                 EngineEvent::Levels(levels) => {
-                    for (target, v) in levels {
+                    for (target, mut v) in levels {
+                        // Post-fader channel meters: scale by the send.
+                        if let super::LevelTarget::Channel(id) = target {
+                            let g = self.inner.borrow().config.borrow().meter_gain(id);
+                            v.iter_mut().for_each(|p| *p = (*p * g).clamp(0.0, 1.0));
+                        }
                         self.emit(AudioEvent::Level(target, v));
                     }
                 }
@@ -500,9 +505,53 @@ impl WasapiManager {
         }
         self.send_input(id);
         self.send_gains(id);
+        self.send_processing(id);
         self.sync_fx(id);
         self.reconcile_apps();
         self.sync_endpoint_names();
+    }
+
+    /// Hand a channel's input conditioning, lip-sync delay and meter tap
+    /// to the engine.
+    fn send_processing(&self, id: u64) {
+        let processing = {
+            let inner = self.inner.borrow();
+            let cfg = inner.config.borrow();
+            let Some(c) = cfg.channel(id) else {
+                return;
+            };
+            let [l, r] = c.lane_gains();
+            Processing {
+                mono_from: match c.input_map {
+                    InputMap::Stereo => None,
+                    InputMap::Left => Some(0),
+                    InputMap::Right => Some(1),
+                },
+                gains: [l as f32, r as f32],
+                delay: (c.delay_ms * engine::RATE / 1000) as usize,
+                delayed: cfg.mixes.iter().map(|m| m.id).filter(|&m| cfg.delays_send(id, m)).collect(),
+                meter_input: c.meter_tap == MeterTap::Input,
+            }
+        };
+        self.send(Command::SetProcessing { id, processing });
+    }
+
+    /// Lip-sync delays (the engine has no loopback latency to configure).
+    pub fn apply_latency(&self) {
+        let ids: Vec<u64> = self.inner.borrow().config.borrow().channels.iter().map(|c| c.id).collect();
+        for id in ids {
+            self.send_processing(id);
+        }
+    }
+
+    /// Input mapping, gain, balance and polarity of a channel.
+    pub fn apply_conditioning(&self, id: u64) {
+        self.send_processing(id);
+    }
+
+    /// Point a channel's meter at its configured tap.
+    pub fn apply_meter_tap(&self, id: u64) {
+        self.send_processing(id);
     }
 
     // ---- VST effects ----------------------------------------------------------------
@@ -557,6 +606,13 @@ impl WasapiManager {
         }
     }
 
+    /// Apply a change to a channel's effects (plugins added, removed,
+    /// reordered, switched or bypassed). Only the plugin host depends on
+    /// them here; it is replaced, as the Windows host takes no live edits.
+    pub fn apply_channel_effects(&self, id: u64) {
+        self.sync_fx(id);
+    }
+
     /// Runtime state (load status + parameters) of a channel's plugins.
     pub fn vst_runtime(&self, id: u64) -> Vec<crate::rack::VstRuntime> {
         self.inner.borrow().fx.runtime(id)
@@ -609,6 +665,9 @@ impl WasapiManager {
             self.apply_master(mix);
         }
         self.all_gains();
+        // Which mixes a channel's lip-sync delay applies to depends on
+        // their kind.
+        self.apply_latency();
         self.sync_endpoint_names();
     }
 
@@ -618,24 +677,32 @@ impl WasapiManager {
         self.send_mixes();
     }
 
-    /// How many microphone mixes the driver can carry: as many virtual
-    /// microphones as it exposes (older drivers have two).
+    /// How many microphone mixes the driver can carry: all `MAX_MICS` once
+    /// any microphone of the pool shows up, two for drivers from before
+    /// it. Judged by the driver's generation, not by counting endpoints: a
+    /// microphone the user disabled in Sound settings, or one that has not
+    /// enumerated yet during a driver restart, is still there.
     pub fn max_virtual_mics(&self) -> Option<usize> {
-        let present = self
-            .inner
-            .borrow()
-            .endpoints
-            .iter()
-            .filter(|e| matches!(e.role, Some(DriverRole::Mic(_))))
-            .count();
-        Some(if present == 0 { MAX_MICS } else { present })
+        let inner = self.inner.borrow();
+        let mics = || {
+            inner.endpoints.iter().filter_map(|e| match e.role {
+                Some(DriverRole::Mic(s)) => Some(s),
+                _ => None,
+            })
+        };
+        let legacy = mics().next().is_some() && mics().all(|s| s < 2);
+        Some(if legacy { 2 } else { MAX_MICS })
     }
 
     /// Give every microphone mix a mic slot, keeping previous assignments
-    /// so apps keep finding their microphone. The Stream mix always owns
-    /// slot 0 ("Crossfade Stream Mix"); slot 1 ("Crossfade VOD Mix") goes
-    /// to the VOD mix, and to other mixes only when every other slot is
-    /// taken, so its default name rarely shows on the wrong mix.
+    /// so apps keep finding their microphone — also while that endpoint is
+    /// missing (disabled, not enumerated yet, an older driver): dropping
+    /// the slot would move the mix to another microphone for good. The
+    /// Stream mix always owns slot 0 ("Crossfade Stream Mix"); slot 1
+    /// ("Crossfade VOD Mix") goes to the VOD mix, and to other mixes only
+    /// when every other slot is taken, so its default name rarely shows on
+    /// the wrong mix. New slots are only handed out within what the driver
+    /// can carry.
     fn assign_mic_slots(&self) {
         let available = self.max_virtual_mics().unwrap_or(MAX_MICS).min(MAX_MICS);
         let inner = self.inner.borrow();
@@ -654,7 +721,7 @@ impl WasapiManager {
                 continue;
             }
             match m.mic_slot {
-                Some(s) if (s as usize) < available && !used[s as usize] => used[s as usize] = true,
+                Some(s) if (s as usize) < MAX_MICS && !used[s as usize] => used[s as usize] = true,
                 _ => m.mic_slot = None,
             }
         }
@@ -970,8 +1037,14 @@ impl WasapiManager {
         };
         match &m.kind {
             MixKind::VirtualMic => {
-                if m.mic_slot.is_none() {
-                    return "No free virtual microphone".to_string();
+                let capacity = self.max_virtual_mics().unwrap_or(MAX_MICS);
+                match m.mic_slot {
+                    None => return "No free virtual microphone".to_string(),
+                    // Kept from a driver with more microphones.
+                    Some(s) if s as usize >= capacity => {
+                        return "Needs the updated Crossfade driver".to_string();
+                    }
+                    Some(_) => {}
                 }
                 // The endpoint's name once the naming service renamed it;
                 // until then (or without the service) what it will be.

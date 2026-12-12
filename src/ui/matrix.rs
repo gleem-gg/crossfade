@@ -160,11 +160,6 @@ impl Matrix {
 
         // ---- Column headers: one per mix, opening its menu ----
         for (col, mix) in cfg.mixes.iter().enumerate() {
-            let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            dot.add_css_class("mix-badge");
-            dot.add_css_class(&mix_class(mix.id));
-            dot.set_size_request(10, 10);
-            dot.set_valign(gtk::Align::Center);
             let name = gtk::Label::builder()
                 .label(mix.short_label())
                 .tooltip_text(&mix.name)
@@ -301,6 +296,16 @@ impl Matrix {
                 });
             }
             head.append(&link);
+            let settings = gtk::Button::builder()
+                .icon_name("emblem-system-symbolic")
+                .valign(gtk::Align::Center)
+                .action_name("win.channel-settings")
+                .action_target(&ch.id.to_variant())
+                .tooltip_text(format!("{} Settings", ch.name))
+                .build();
+            settings.add_css_class("flat");
+            settings.add_css_class("circular");
+            head.append(&settings);
             self.grid.attach(&head, 0, row, 1, 1);
             self.meters.borrow_mut().insert(ch.id, meter);
             self.links.borrow_mut().insert(ch.id, link);
@@ -478,8 +483,22 @@ impl Matrix {
 
     /// Push the config's levels into the cells without firing handlers.
     pub fn load_config(&self, cfg: &Config) {
+        self.load_sends(cfg, None);
+        self.load_masters(cfg);
+    }
+
+    /// Push one channel's sends and link state (a fader of it moved).
+    pub fn load_channel(&self, cfg: &Config, id: u64) {
+        self.load_sends(cfg, Some(id));
+    }
+
+    /// Sends and link toggles of `only` that channel, or of every one.
+    fn load_sends(&self, cfg: &Config, only: Option<u64>) {
         self.guard.set(true);
         for ((id, mix), cell) in self.cells.borrow().iter() {
+            if only.is_some_and(|o| o != *id) {
+                continue;
+            }
             let Some(ch) = cfg.channel(*id) else {
                 continue;
             };
@@ -499,10 +518,19 @@ impl Matrix {
             }
         }
         for (id, link) in self.links.borrow().iter() {
+            if only.is_some_and(|o| o != *id) {
+                continue;
+            }
             if let Some(ch) = cfg.channel(*id) {
                 link.set_active(ch.linked);
             }
         }
+        self.guard.set(false);
+    }
+
+    /// Push the master row (a master level or mute changed).
+    pub fn load_masters(&self, cfg: &Config) {
+        self.guard.set(true);
         for (mix, cell) in self.masters.borrow().iter() {
             let Some(m) = cfg.mix(*mix) else {
                 continue;

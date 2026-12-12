@@ -13,6 +13,7 @@ use crate::config::{
 };
 use crate::midi::{MidiEvent, MidiManager};
 
+use super::channel_settings;
 use super::channel_strip::{ChannelStrip, StripLayout};
 use super::dbus;
 use super::effects::{self, EffectsDeps};
@@ -23,9 +24,13 @@ use super::midi as midi_ui;
 use super::mix_dialog::{self, MixDialogDeps, MixRequest};
 use super::mix_list::{self, MixHeader, MixList};
 use super::outputs::{OutputsPanel, SinkItems};
+#[cfg(target_os = "linux")]
+use super::preferences;
 use super::setup;
 use super::sidebar::Sidebar;
 use super::tray;
+#[cfg(target_os = "linux")]
+use super::wave_watchdog;
 use super::wave_xlr;
 
 /// An armed "Learn MIDI" dialog waiting for the next hardware event.
@@ -252,9 +257,18 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
     menu_settings.append(Some("Wave XLR…"), Some("win.wave-xlr"));
     menu_settings.append(Some("MIDI Controllers…"), Some("win.midi"));
     menu_settings.append(Some("Add Mix…"), Some("win.add-mix"));
+    #[cfg(target_os = "linux")]
+    menu_settings.append(
+        Some("Restart Stuck Wave Automatically"),
+        Some("win.wave-auto-restart"),
+    );
     menu_settings.append(Some("Start at Login"), Some("win.autostart"));
     menu.append_section(None, &menu_settings);
     let menu_general = gio::Menu::new();
+    // Latency settings only exist for the PipeWire backend.
+    if cfg!(target_os = "linux") {
+        menu_general.append(Some("Preferences"), Some("win.preferences"));
+    }
     menu_general.append(Some("About"), Some("win.about"));
     menu_general.append(Some("Quit"), Some("app.quit"));
     menu.append_section(None, &menu_general);
@@ -458,6 +472,8 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
     rebuild_strips(&app);
     rebuild_mix_views(&app);
     app.manager.connect_server();
+    #[cfg(target_os = "linux")]
+    start_wave_watchdog(&app);
     window
 }
 
@@ -629,7 +645,19 @@ fn perform(app: &Rc<App>, action: ControlAction) {
     }
 }
 
-/// Set a channel's send level. A linked channel moves every send.
+/// The sends a channel's link ties together: the mixes the current view
+/// shows. Simple view leaves the mixes only Advanced view shows alone, so
+/// a link never moves a level the user cannot see.
+fn linked_mixes(cfg: &Config) -> Vec<MixId> {
+    if cfg.ui.advanced {
+        cfg.mixes.iter().map(|m| m.id).collect()
+    } else {
+        cfg.simple_mixes().iter().map(|m| m.id).collect()
+    }
+}
+
+/// Set a channel's send level. A linked channel moves every linked send
+/// along (see `linked_mixes`).
 fn set_send_volume(app: &Rc<App>, id: u64, mix: MixId, value: f64) {
     let value = value.clamp(0.0, 1.0);
     let changed: Vec<MixId> = {
@@ -637,11 +665,17 @@ fn set_send_volume(app: &Rc<App>, id: u64, mix: MixId, value: f64) {
         if cfg.mix(mix).is_none() {
             return;
         }
-        let ids: Vec<MixId> = cfg.mixes.iter().map(|m| m.id).collect();
+        let linked = linked_mixes(&cfg);
         let Some(ch) = cfg.channel_mut(id) else {
             return;
         };
-        let targets = if ch.linked { ids } else { vec![mix] };
+        // A send outside the linked set (e.g. a MIDI fader on a mix Simple
+        // view hides) moves alone.
+        let targets = if ch.linked && linked.contains(&mix) {
+            linked
+        } else {
+            vec![mix]
+        };
         targets
             .into_iter()
             .filter(|m| {
@@ -658,7 +692,7 @@ fn set_send_volume(app: &Rc<App>, id: u64, mix: MixId, value: f64) {
     for m in changed {
         app.manager.apply_channel_mix(id, m);
     }
-    sync_values(app);
+    sync_channel(app, id);
     schedule_save(app);
 }
 
@@ -677,13 +711,13 @@ fn set_send_mute(app: &Rc<App>, id: u64, mix: MixId, muted: Option<bool>) {
         if send.muted == muted {
             drop(cfg);
             // Still resync: a widget may show a state the config rejected.
-            sync_values(app);
+            sync_channel(app, id);
             return;
         }
         send.muted = muted;
     }
     app.manager.apply_channel_mix(id, mix);
-    sync_values(app);
+    sync_channel(app, id);
     schedule_save(app);
     refresh_leds(app);
 }
@@ -701,7 +735,7 @@ fn set_master_volume(app: &Rc<App>, mix: MixId, value: f64) {
         m.volume = value;
     }
     app.manager.apply_master(mix);
-    sync_values(app);
+    sync_masters(app);
     schedule_save(app);
 }
 
@@ -718,12 +752,13 @@ fn set_master_mute(app: &Rc<App>, mix: MixId, muted: Option<bool>) {
         m.muted = muted;
     }
     app.manager.apply_master(mix);
-    sync_values(app);
+    sync_masters(app);
     schedule_save(app);
     refresh_leds(app);
 }
 
-/// Link or unlink a channel's sends. Linking levels every send to the mix
+/// Link or unlink a channel's sends. Linking levels every linked send (see
+/// `linked_mixes`) to the mix
 /// the user is looking at (the focused one in Advanced view, the first
 /// fader in Simple view).
 fn set_linked(app: &Rc<App>, id: u64, linked: bool) {
@@ -744,7 +779,7 @@ fn set_linked(app: &Rc<App>, id: u64, linked: bool) {
     if linked {
         set_send_volume(app, id, lead.0, lead.1);
     }
-    sync_values(app);
+    sync_channel(app, id);
     schedule_save(app);
 }
 
@@ -1375,16 +1410,24 @@ fn rebuild_matrix(app: &Rc<App>) {
     );
 }
 
-/// Push every level from the config into every view.
-fn sync_values(app: &Rc<App>) {
+/// Push one channel's sends into every view showing them. Runs on every
+/// fader tick, so it touches only that channel's widgets.
+fn sync_channel(app: &Rc<App>, id: u64) {
     let cfg = app.config.borrow();
-    for (id, strip) in app.strips.borrow().iter() {
-        if let Some(ch) = cfg.channel(*id) {
-            strip.load_config(ch);
-        }
+    let Some(ch) = cfg.channel(id) else {
+        return;
+    };
+    if let Some((_, strip)) = app.strips.borrow().iter().find(|(cid, _)| *cid == id) {
+        strip.load_config(ch);
     }
+    app.matrix.load_channel(&cfg, id);
+}
+
+/// Push the mixes' master levels into every view showing them.
+fn sync_masters(app: &Rc<App>) {
+    let cfg = app.config.borrow();
     app.outputs.load_config(&cfg);
-    app.matrix.load_config(&cfg);
+    app.matrix.load_masters(&cfg);
     app.mix_header.load_config(&cfg);
 }
 
@@ -1823,11 +1866,12 @@ fn wire_strip(app: &Rc<App>, strip: &ChannelStrip, id: u64) {
                 ch.name = text;
             }
             schedule_save(&app);
+            // The sidebar update also renames the channel in the matrix.
             update_sidebar(&app);
             rebuild_add_menu(&app);
-            rebuild_matrix(&app);
-            // Virtual/App channels expose a device named after the channel;
-            // rebuild the channel sink once the user stops typing.
+            // Once the user stops typing: Virtual/App channels expose a
+            // device named after the channel, so rebuild the channel sink;
+            // and rebuild the matrix for the tooltips naming the channel.
             let epoch = {
                 let mut epochs = app.rename_epoch.borrow_mut();
                 let e = epochs.entry(id).or_insert(0);
@@ -1848,6 +1892,7 @@ fn wire_strip(app: &Rc<App>, strip: &ChannelStrip, id: u64) {
                 if needs_sink {
                     app.manager.rebuild_channel(id);
                 }
+                rebuild_matrix(&app);
             });
         });
     }
@@ -1893,7 +1938,7 @@ fn wire_strip(app: &Rc<App>, strip: &ChannelStrip, id: u64) {
             let on_structure = {
                 let app = app.clone();
                 Rc::new(move |id: u64| {
-                    app.manager.rebuild_channel(id);
+                    app.manager.apply_channel_effects(id);
                     schedule_save(&app);
                     update_sidebar(&app);
                     let cfg = app.config.borrow();
@@ -1966,6 +2011,54 @@ fn wire_strip(app: &Rc<App>, strip: &ChannelStrip, id: u64) {
             confirm.present(Some(btn));
         });
     }
+}
+
+// ---- Channel settings and preferences ----------------------------------------------
+
+fn open_channel_settings(app: &Rc<App>, id: u64) {
+    let Some(window) = app.window.upgrade() else {
+        return;
+    };
+    let on_changed: Rc<dyn Fn()> = {
+        let app = app.clone();
+        Rc::new(move || {
+            schedule_save(&app);
+            let cfg = app.config.borrow();
+            if let Some(ch) = cfg.channel(id)
+                && let Some((_, strip)) = app.strips.borrow().iter().find(|(cid, _)| *cid == id)
+            {
+                strip.update_fx_indicator(ch);
+            }
+        })
+    };
+    channel_settings::open(
+        &window,
+        channel_settings::ChannelSettingsDeps {
+            config: app.config.clone(),
+            manager: app.manager.clone(),
+            on_changed,
+        },
+        id,
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn open_preferences(app: &Rc<App>) {
+    let Some(window) = app.window.upgrade() else {
+        return;
+    };
+    let on_changed: Rc<dyn Fn()> = {
+        let app = app.clone();
+        Rc::new(move || schedule_save(&app))
+    };
+    preferences::open(
+        &window,
+        preferences::PreferencesDeps {
+            config: app.config.clone(),
+            manager: app.manager.clone(),
+            on_changed,
+        },
+    );
 }
 
 // ---- Outputs section -----------------------------------------------------------
@@ -2143,6 +2236,33 @@ fn enforce_xlr_volume(
     }
 }
 
+/// Watch connected Elgato Waves for a firmware wedge and restart them (see
+/// `crate::wave`).
+#[cfg(target_os = "linux")]
+fn start_wave_watchdog(app: &Rc<App>) {
+    let after_restart: Rc<dyn Fn()> = {
+        let app = Rc::downgrade(app);
+        Rc::new(move || {
+            let Some(app) = app.upgrade() else {
+                return;
+            };
+            // A wedge that hung the audio server can leave the connection
+            // failed; the Retry button's job, done for the user.
+            if app.stack.visible_child_name().as_deref() == Some("error") {
+                app.stack.set_visible_child_name("connecting");
+                app.manager.connect_server();
+            }
+        })
+    };
+    wave_watchdog::start(wave_watchdog::WatchdogDeps {
+        config: app.config.clone(),
+        manager: app.manager.clone(),
+        window: app.window.clone(),
+        toasts: app.toasts.clone(),
+        after_restart,
+    });
+}
+
 // ---- Window actions -------------------------------------------------------------
 
 fn wire_actions(app: &Rc<App>, window: &adw::ApplicationWindow) {
@@ -2230,6 +2350,46 @@ fn wire_actions(app: &Rc<App>, window: &adw::ApplicationWindow) {
     }
     window.add_action(&remove_mix);
 
+    let channel_settings =
+        gio::SimpleAction::new("channel-settings", Some(glib::VariantTy::UINT64));
+    {
+        let app = app.clone();
+        channel_settings.connect_activate(move |_, param| {
+            if let Some(id) = param.and_then(|v| v.get::<u64>()) {
+                open_channel_settings(&app, id);
+            }
+        });
+    }
+    window.add_action(&channel_settings);
+
+    #[cfg(target_os = "linux")]
+    {
+        let wave_restart = gio::SimpleAction::new_stateful(
+            "wave-auto-restart",
+            None,
+            &app.config.borrow().wave_auto_restart.to_variant(),
+        );
+        let app = app.clone();
+        wave_restart.connect_activate(move |action, _| {
+            let enable = !action
+                .state()
+                .and_then(|s| s.get::<bool>())
+                .unwrap_or(false);
+            action.set_state(&enable.to_variant());
+            app.config.borrow_mut().wave_auto_restart = enable;
+            schedule_save(&app);
+        });
+        window.add_action(&wave_restart);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let preferences = gio::SimpleAction::new("preferences", None);
+        let app = app.clone();
+        preferences.connect_activate(move |_, _| open_preferences(&app));
+        window.add_action(&preferences);
+    }
+
     let midi_action = gio::SimpleAction::new("midi", None);
     {
         let app = app.clone();
@@ -2312,6 +2472,9 @@ fn wire_quit(app: &Rc<App>, application: &adw::Application, window: &adw::Applic
     quit.connect_activate(move |_, _| {
         remember_window(&app, &window);
         app.config.borrow().save();
+        // Shutting down can take a few seconds (effect hosts save plugin
+        // state on their way out); don't leave a dead window on screen.
+        window.set_visible(false);
         // Leave controller pads dark instead of frozen at the last state.
         let lit: Vec<(String, u8, u8)> = app.midi_led.borrow_mut().drain().map(|(k, _)| k).collect();
         let off = app.config.borrow().midi.off_velocity;
@@ -2336,7 +2499,10 @@ fn wire_quit(app: &Rc<App>, application: &adw::Application, window: &adw::Applic
                 }
             }));
         }
-        glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+        // Safety net for an unresponsive audio server. Longer than the
+        // effect hosts' exit grace period (fx::EXIT_GRACE), so a host that
+        // hangs is SIGKILLed before we give up waiting on it.
+        glib::timeout_add_local_once(Duration::from_millis(6500), move || {
             if !done.replace(true) {
                 finish();
             }
