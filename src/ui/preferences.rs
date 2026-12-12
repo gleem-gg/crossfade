@@ -34,6 +34,10 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: PreferencesDeps) -> adw::Dialo
 
     let dialog = adw::PreferencesDialog::builder()
         .title("Preferences")
+        // Same width as Channel Settings; a little height so the short
+        // page doesn't end flush against the dialog's bottom edge.
+        .content_width(520)
+        .content_height(360)
         .search_enabled(false)
         .build();
     let page = adw::PreferencesPage::new();
