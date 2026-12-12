@@ -1,20 +1,24 @@
-//! VST2/VST3 plugin discovery.
+//! VST plugin discovery.
 //!
-//! Plugins are collected from the conventional Linux folders (plus
-//! `~/vst`, `$VST_PATH` and `$VST3_PATH`) and identified with Carla's
-//! `carla-discovery-native` tool, which safely loads each binary in a
-//! throwaway process and reports the plugins inside — essential for VST3
-//! bundles that contain many plugins behind one file. Results are cached
-//! in `~/.cache/gleem-crossfade/vst-scan-v2.json` keyed by path + mtime, so only
-//! new or changed binaries are probed on later scans.
-
-// The plugin types are part of the (shared) config format; discovery and
-// hosting are only wired up on Linux.
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+//! Linux: VST2/VST3 plugins are collected from the conventional folders
+//! (plus `~/vst`, `$VST_PATH` and `$VST3_PATH`) and identified with Carla's
+//! `carla-discovery-native` tool.
+//!
+//! Windows: VST3 plugins are collected from `Common Files\VST3`, the
+//! per-user `Programs\Common\VST3` and `%VST3_PATH%`, and identified with
+//! `crossfade-vsthost.exe --probe`.
+//!
+//! Either tool loads each binary in a throwaway process (a plugin that
+//! crashes on load cannot take Crossfade with it) and reports the plugins
+//! inside — essential for VST3 bundles that contain many plugins behind one
+//! file. Results are cached in `vst-scan-v2.json` in the user cache folder,
+//! keyed by path + mtime, so only new or changed binaries are probed on
+//! later scans.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 use gtk::glib;
@@ -63,6 +67,7 @@ fn cache_path() -> PathBuf {
     glib::user_cache_dir().join("gleem-crossfade").join("vst-scan-v2.json")
 }
 
+#[cfg(target_os = "linux")]
 fn discovery_tool() -> Option<PathBuf> {
     [
         "/usr/lib64/carla/carla-discovery-native",
@@ -75,6 +80,7 @@ fn discovery_tool() -> Option<PathBuf> {
     .find(|p| p.exists())
 }
 
+#[cfg(target_os = "linux")]
 fn carla_backend_present() -> bool {
     ["/usr/share/carla/carla_backend.py", "/usr/local/share/carla/carla_backend.py"]
         .iter()
@@ -83,13 +89,43 @@ fn carla_backend_present() -> bool {
 
 /// Whether VST hosting can work at all (used to hint at the missing
 /// dependency in the UI).
+#[cfg(target_os = "linux")]
 pub fn available() -> bool {
     discovery_tool().is_some()
         && carla_backend_present()
         && glib::find_program_in_path("python3").is_some()
 }
 
+/// Whether VST hosting can work at all: the host ships with the app.
+#[cfg(windows)]
+pub fn available() -> bool {
+    host_exe().is_some()
+}
+
+/// `crossfade-vsthost.exe`: next to the app, or `%CROSSFADE_VSTHOST%`
+/// (development builds).
+#[cfg(windows)]
+pub fn host_exe() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("CROSSFADE_VSTHOST").map(PathBuf::from)
+        && p.is_file()
+    {
+        return Some(p);
+    }
+    let exe = std::env::current_exe().ok()?;
+    let p = exe.parent()?.join("crossfade-vsthost.exe");
+    p.is_file().then_some(p)
+}
+
+/// Where the picker looked, for its empty state.
+#[cfg(target_os = "linux")]
+pub const SEARCHED: &str =
+    "Searched ~/vst, ~/.vst, ~/.vst3, the system vst/vst3 folders, and $VST_PATH/$VST3_PATH.";
+#[cfg(windows)]
+pub const SEARCHED: &str =
+    "Searched Common Files\\VST3, your own Programs\\Common\\VST3 folder, and %VST3_PATH%.";
+
 /// The folders searched, in order.
+#[cfg(target_os = "linux")]
 fn plugin_dirs() -> Vec<(PathBuf, VstFormat)> {
     let home = glib::home_dir();
     let mut dirs: Vec<(PathBuf, VstFormat)> = Vec::new();
@@ -117,8 +153,62 @@ fn plugin_dirs() -> Vec<(PathBuf, VstFormat)> {
     dirs
 }
 
+/// The folders searched, in order (VST3 only: the host has no VST2
+/// support).
+#[cfg(windows)]
+fn plugin_dirs() -> Vec<(PathBuf, VstFormat)> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    if let Some(v) = std::env::var_os("VST3_PATH") {
+        for part in std::env::split_paths(&v) {
+            push(part);
+        }
+    }
+    if let Some(common) = std::env::var_os("CommonProgramFiles") {
+        push(PathBuf::from(common).join("VST3"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        push(PathBuf::from(local).join("Programs").join("Common").join("VST3"));
+    }
+    dirs.into_iter().map(|d| (d, VstFormat::Vst3)).collect()
+}
+
+/// Candidate `.vst3` bundles (folders) and single-file plugins, a few
+/// vendor folder levels deep; bundles are not looked into.
+#[cfg(windows)]
+fn candidates() -> Vec<(String, VstFormat)> {
+    fn walk(dir: &Path, depth: u32, out: &mut Vec<(String, VstFormat)>) {
+        let Ok(read) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let is_vst3 = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("vst3"));
+            if is_vst3 {
+                out.push((path.display().to_string(), VstFormat::Vst3));
+            } else if depth > 0 && path.is_dir() {
+                walk(&path, depth - 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (dir, _) in plugin_dirs() {
+        walk(&dir, 3, &mut out);
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Candidate binaries: `.so` files for VST2, `.vst3` bundles (or files)
 /// for VST3. One directory level deep, following the common layouts.
+#[cfg(target_os = "linux")]
 fn candidates() -> Vec<(String, VstFormat)> {
     let mut out = Vec::new();
     for (dir, format) in plugin_dirs() {
@@ -157,6 +247,24 @@ fn candidates() -> Vec<(String, VstFormat)> {
 }
 
 fn mtime_of(path: &str) -> i64 {
+    // A bundle folder's own time does not change when its binary is
+    // updated in place; the binary's does.
+    #[cfg(windows)]
+    if let Some(stem) = Path::new(path).file_name()
+        && Path::new(path).is_dir()
+    {
+        let binary = Path::new(path)
+            .join("Contents")
+            .join("x86_64-win")
+            .join(stem);
+        if binary.is_file() {
+            return mtime_secs(&binary.display().to_string());
+        }
+    }
+    mtime_secs(path)
+}
+
+fn mtime_secs(path: &str) -> i64 {
     fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
@@ -165,7 +273,29 @@ fn mtime_of(path: &str) -> i64 {
         .unwrap_or(0)
 }
 
+/// Probe one bundle with `crossfade-vsthost.exe --probe`.
+#[cfg(windows)]
+fn discover(tool: &Path, path: &str, format: VstFormat) -> Vec<VstEntry> {
+    crate::audio::probe_vst(tool, path)
+        .iter()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|v| {
+            let name = v["name"].as_str()?.to_string();
+            Some(VstEntry {
+                path: path.to_string(),
+                format,
+                label: v["label"].as_str().unwrap_or_default().to_string(),
+                unique_id: 0,
+                name,
+                audio_ins: v["audio_ins"].as_u64().unwrap_or(0) as u32,
+                audio_outs: v["audio_outs"].as_u64().unwrap_or(0) as u32,
+            })
+        })
+        .collect()
+}
+
 /// Run carla-discovery-native on one binary and parse the plugins found.
+#[cfg(target_os = "linux")]
 fn discover(tool: &Path, path: &str, format: VstFormat) -> Vec<VstEntry> {
     let output = Command::new(tool)
         .arg(format.as_str())
@@ -249,7 +379,11 @@ fn discover(tool: &Path, path: &str, format: VstFormat) -> Vec<VstEntry> {
 /// Scan all folders. Blocking; fast when the cache is warm (only new or
 /// changed binaries are probed).
 pub fn scan() -> Vec<VstEntry> {
-    let Some(tool) = discovery_tool() else {
+    #[cfg(target_os = "linux")]
+    let tool = discovery_tool();
+    #[cfg(windows)]
+    let tool = host_exe();
+    let Some(tool) = tool else {
         return Vec::new();
     };
     let cpath = cache_path();

@@ -15,7 +15,6 @@ use crate::midi::{MidiEvent, MidiManager};
 
 use super::channel_strip::{ChannelStrip, StripLayout};
 use super::dbus;
-#[cfg(target_os = "linux")]
 use super::effects::{self, EffectsDeps};
 use super::heading_label;
 use super::input_picker::InputOptions;
@@ -91,7 +90,6 @@ struct App {
     rename_epoch: RefCell<HashMap<u64, u64>>,
     /// The open effects dialog (channel id + hooks), so VST rack load
     /// results and native-UI parameter edits can update it live.
-    #[cfg(target_os = "linux")]
     fx_dialog: RefCell<Option<(u64, Rc<effects::DialogHooks>)>>,
     /// Refresh hook of the open setup dialog, driven by device changes.
     setup_hook: RefCell<Option<Rc<dyn Fn()>>>,
@@ -376,7 +374,6 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
         notify_pending: Cell::new(false),
         levels: Rc::new(RefCell::new(HashMap::new())),
         rename_epoch: RefCell::new(HashMap::new()),
-        #[cfg(target_os = "linux")]
         fx_dialog: RefCell::new(None),
         setup_hook: RefCell::new(None),
         setup_prompted: Cell::new(false),
@@ -552,7 +549,6 @@ fn wire_audio_events(app: &Rc<App>) {
                 }
                 }
             }
-            #[cfg(target_os = "linux")]
             AudioEvent::VstChanged(id) => {
                 let hooks = app
                     .fx_dialog
@@ -564,7 +560,6 @@ fn wire_audio_events(app: &Rc<App>) {
                     (hooks.refresh)();
                 }
             }
-            #[cfg(target_os = "linux")]
             AudioEvent::VstParams(id, updates) => {
                 schedule_save(&app);
                 let hooks = app
@@ -577,8 +572,6 @@ fn wire_audio_events(app: &Rc<App>) {
                     (hooks.sync_params)(&updates);
                 }
             }
-            #[cfg(not(target_os = "linux"))]
-            AudioEvent::VstChanged(_) | AudioEvent::VstParams(..) => {}
         }
     });
 }
@@ -1894,7 +1887,6 @@ fn wire_strip(app: &Rc<App>, strip: &ChannelStrip, id: u64) {
         });
     }
 
-    #[cfg(target_os = "linux")]
     {
         let app = app.clone();
         strip.fx.connect_clicked(move |btn| {

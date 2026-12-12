@@ -1,0 +1,2 @@
+// The editor windows' icon (LoadIconW(..., 1) in editor_win.cpp).
+1 ICON "..\\..\\packaging\\windows\\gleem-crossfade.ico"

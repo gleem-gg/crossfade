@@ -339,14 +339,14 @@ impl ChannelConfig {
     }
 
     /// VST plugins that should actually be loaded into the rack.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn enabled_vsts(&self) -> Vec<&VstPluginConfig> {
         self.vst_plugins.iter().filter(|p| p.enabled).collect()
     }
 
-    /// Whether this channel routes through an FX bridge at all.
+    /// Whether this channel routes through effects at all (LV2 chains only
+    /// exist on Linux).
     pub fn fx_active(&self) -> bool {
-        self.effects.iter().any(|e| e.enabled)
+        (cfg!(target_os = "linux") && self.effects.iter().any(|e| e.enabled))
             || self.vst_plugins.iter().any(|p| p.enabled)
     }
 
@@ -370,7 +370,6 @@ impl ChannelConfig {
     }
 
     /// Append a VST plugin from a discovery entry.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn add_vst(&mut self, entry: &crate::vst::VstEntry) -> u64 {
         let id = self.next_effect_id;
         self.next_effect_id += 1;
@@ -386,7 +385,6 @@ impl ChannelConfig {
         id
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn vst_mut(&mut self, vst_id: u64) -> Option<&mut VstPluginConfig> {
         self.vst_plugins.iter_mut().find(|p| p.id == vst_id)
     }

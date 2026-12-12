@@ -19,6 +19,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient,
@@ -35,6 +36,7 @@ use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
 use windows::core::{HSTRING, PCWSTR, w};
 
 use super::driver::{DriverRole, MicFeed};
+use super::fxhost::{self, FxLink};
 use crate::audio::{LevelTarget, MixId};
 
 pub const RATE: u32 = 48_000;
@@ -50,6 +52,11 @@ const OUTPUT_PADDING: u32 = 960;
 const OUTPUT_TARGET: usize = 240;
 /// Never produce more than this per tick, even after a stall (100 ms).
 const MAX_BLOCK: usize = 4800;
+/// How long one tick waits for the channels' plugin hosts, all together.
+const FX_DEADLINE: Duration = Duration::from_millis(3);
+/// Consecutive blocks a plugin host may miss before it is given up on
+/// (about a second).
+const FX_STALL_BLOCKS: u32 = 200;
 const LEVEL_INTERVAL: Duration = Duration::from_millis(50);
 const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -86,12 +93,16 @@ pub enum Command {
     /// Master gain of a hardware-output mix (microphone mixes have their
     /// master folded into the send gains).
     SetMasterGain { mix: MixId, gain: f32 },
+    /// Route a channel through its plugin host (`None` = play it dry).
+    SetFx { id: u64, fx: Option<FxLink> },
     Shutdown,
 }
 
 pub enum EngineEvent {
     Levels(Vec<(LevelTarget, Vec<f64>)>),
     Warning(String),
+    /// A channel's plugin host stopped answering; the channel plays dry.
+    FxStalled(u64),
 }
 
 pub struct Engine {
@@ -444,6 +455,13 @@ struct Input {
     /// zipper noise).
     sends: HashMap<MixId, SendGain>,
     peak: [f32; 2],
+    /// This tick's audio, after the plugins.
+    block: Vec<Frame>,
+    fx: Option<FxLink>,
+    /// The current block went to the plugin host.
+    fx_submitted: bool,
+    /// Consecutive blocks the host missed.
+    fx_misses: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -462,6 +480,10 @@ impl Input {
             fifo: Elastic::new(INPUT_TARGET),
             sends: HashMap::new(),
             peak: [0.0; 2],
+            block: Vec::with_capacity(MAX_BLOCK),
+            fx: None,
+            fx_submitted: false,
+            fx_misses: 0,
         }
     }
 }
@@ -552,6 +574,8 @@ struct State {
     events: Sender<EngineEvent>,
     inputs: HashMap<u64, Input>,
     buses: Vec<Bus>,
+    /// Bounds the wait for plugin hosts precisely (see `FxLink::collect`).
+    fx_timer: Option<HANDLE>,
 }
 
 impl State {
@@ -615,6 +639,12 @@ impl State {
                 if let Some(bus) = self.buses.iter_mut().find(|b| b.id == mix) {
                     bus.gain_target = gain;
                 }
+            }
+            Command::SetFx { id, fx } => {
+                let input = self.inputs.entry(id).or_insert_with(Input::new);
+                input.fx = fx;
+                input.fx_submitted = false;
+                input.fx_misses = 0;
             }
             Command::Shutdown => {}
         }
@@ -681,6 +711,8 @@ impl State {
             bus.buf.clear();
             bus.buf.resize(n, [0.0; 2]);
         }
+        // Every input's block first, handed to its plugin host right away so
+        // the hosts all work in parallel...
         for input in self.inputs.values_mut() {
             if let Some(stream) = &input.stream
                 && stream.drain(&mut input.fifo).is_err()
@@ -690,8 +722,39 @@ impl State {
                 input.fifo.clear();
                 input.retry_at = now + RETRY_INTERVAL;
             }
-            input.fifo.pull(n, &mut scratch.block);
-            for f in &scratch.block {
+            input.fifo.pull(n, &mut input.block);
+            input.fx_submitted = input.fx.as_mut().is_some_and(|fx| fx.submit(&input.block));
+        }
+        // ...then their results, all against one deadline.
+        let deadline = Instant::now() + FX_DEADLINE;
+        let mut stalled = Vec::new();
+        for (id, input) in &mut self.inputs {
+            let Some(fx) = input.fx.as_mut() else {
+                continue;
+            };
+            let ok =
+                input.fx_submitted && fx.collect(&mut input.block, self.fx_timer, deadline);
+            if ok {
+                input.fx_misses = 0;
+                continue;
+            }
+            // Late (or gone): this block is lost. Silence, not the dry
+            // signal: a noise gate or suppressor that briefly lets
+            // everything through is worse than a dropout.
+            input.block.fill([0.0; 2]);
+            input.fx_misses += 1;
+            if input.fx_misses >= FX_STALL_BLOCKS {
+                input.fx = None;
+                input.fx_misses = 0;
+                stalled.push(*id);
+            }
+        }
+        for id in stalled {
+            let _ = self.events.send(EngineEvent::FxStalled(id));
+        }
+
+        for input in self.inputs.values_mut() {
+            for f in &input.block {
                 input.peak[0] = input.peak[0].max(f[0].abs());
                 input.peak[1] = input.peak[1].max(f[1].abs());
             }
@@ -705,7 +768,7 @@ impl State {
                     continue;
                 }
                 let step = (to - from) / n as f32;
-                for (i, (dst, src)) in bus.buf.iter_mut().zip(&scratch.block).enumerate() {
+                for (i, (dst, src)) in bus.buf.iter_mut().zip(&input.block).enumerate() {
                     let g = from + step * i as f32;
                     dst[0] += src[0] * g;
                     dst[1] += src[1] * g;
@@ -798,6 +861,7 @@ fn run(commands: Receiver<Command>, events: Sender<EngineEvent>) {
         events,
         inputs: HashMap::new(),
         buses: Vec::new(),
+        fx_timer: fxhost::deadline_timer(),
     };
     let mut scratch = Scratch::default();
     let start = Instant::now();
@@ -835,7 +899,14 @@ fn run(commands: Receiver<Command>, events: Sender<EngineEvent>) {
         std::thread::sleep(TICK);
     }
 
+    let timer = state.fx_timer.take();
     drop(state);
+    if let Some(timer) = timer {
+        // SAFETY: created by `deadline_timer`, no longer used.
+        unsafe {
+            let _ = CloseHandle(timer);
+        }
+    }
     // SAFETY: balanced with the CoInitializeEx above.
     unsafe { CoUninitialize() };
 }

@@ -15,6 +15,8 @@ pub use pulse::PulseManager as AudioManager;
 mod wasapi;
 #[cfg(windows)]
 pub use wasapi::WasapiManager as AudioManager;
+#[cfg(windows)]
+pub use wasapi::probe_vst;
 
 /// Stable identifier of one mix bus. The three mixes Crossfade always had
 /// keep fixed ids — Monitor 0, Stream 1, VOD 2 — so configs, MIDI bindings
@@ -107,12 +109,10 @@ pub enum AudioEvent {
     /// Peak levels per channel (one entry for mono, two for stereo).
     Level(LevelTarget, Vec<f64>),
     /// A channel's VST rack finished (re)loading; parameter info changed.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     VstChanged(u64),
     /// VST parameters were edited from a plugin's own window and written
     /// into the config: (channel, [(plugin cfg_id, param index, value)]).
     /// The config should be persisted and open dialog sliders updated.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     VstParams(u64, Vec<(u64, u32, f64)>),
 }
 

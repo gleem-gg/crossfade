@@ -33,6 +33,7 @@ use gtk::{gio, glib};
 
 use crate::config::ChannelConfig;
 use crate::lv2::Catalog;
+use crate::rack::{self, VstReplyOutcome, VstRuntime};
 
 const VSTHOST_SCRIPT: &str = include_str!("../data/vsthost.py");
 
@@ -72,46 +73,6 @@ pub enum FxEvent {
     /// A protocol line arrived from a channel's VST host helper; route it
     /// back into `FxManager::handle_vst_reply`.
     VstReply(u64, String),
-}
-
-/// One parameter of a loaded VST plugin, as reported by the helper.
-#[derive(Clone, Debug)]
-pub struct VstParamInfo {
-    pub index: u32,
-    pub name: String,
-    pub min: f64,
-    pub max: f64,
-    pub value: f64,
-    pub toggled: bool,
-    pub integer: bool,
-}
-
-#[derive(Clone, Debug)]
-pub enum VstState {
-    Loading,
-    Loaded,
-    Failed(String),
-}
-
-/// Runtime info for one configured VST plugin (UI reads this to render
-/// parameter rows).
-#[derive(Clone, Debug)]
-pub struct VstRuntime {
-    pub cfg_id: u64,
-    pub state: VstState,
-    /// The plugin ships its own editor window (openable via show_vst_ui).
-    pub has_ui: bool,
-    pub params: Vec<VstParamInfo>,
-}
-
-/// What a helper protocol line amounted to.
-#[derive(Default)]
-pub struct VstReplyOutcome {
-    /// Plugin load results arrived; the effects dialog should refresh.
-    pub structure_changed: bool,
-    /// Parameter edits made in a plugin's native UI: (cfg_id, index, value).
-    /// The caller persists these into the channel config.
-    pub params: Vec<(u64, u32, f64)>,
 }
 
 struct Slot {
@@ -371,25 +332,11 @@ impl FxManager {
     /// Make sure a helper hosting exactly the channel's enabled VST plugins
     /// runs (respawning when the set changed); returns whether one runs.
     pub fn ensure_vst_host(&mut self, id: u64, cfg: &ChannelConfig) -> bool {
-        let enabled = cfg.enabled_vsts();
-        if enabled.is_empty() {
+        let desc = rack::signature(cfg);
+        if desc.is_empty() {
             self.kill_vst(id);
             return false;
         }
-        let desc: String = enabled
-            .iter()
-            .map(|p| {
-                format!(
-                    "{}\x1f{}\x1f{}\x1f{}\x1f{}",
-                    p.id,
-                    p.path,
-                    p.label,
-                    p.unique_id,
-                    p.format.as_str()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\x1e");
         let mut fails = 0;
         if let Some(s) = self.vsts.get(&id)
             && s.desc == desc {
@@ -445,32 +392,8 @@ impl FxManager {
             });
         }
 
-        let plugins: Vec<serde_json::Value> = enabled
-            .iter()
-            .map(|p| {
-                serde_json::json!({
-                    "cfg_id": p.id,
-                    "path": p.path,
-                    "format": p.format.as_str(),
-                    "name": p.name,
-                    "label": p.label,
-                    "unique_id": p.unique_id,
-                    "active": true,
-                    "params": p.params,
-                })
-            })
-            .collect();
-        let msg = serde_json::json!({ "cmd": "load", "plugins": plugins });
-        let _ = writeln!(stdin, "{msg}");
-        let runtime = enabled
-            .iter()
-            .map(|p| VstRuntime {
-                cfg_id: p.id,
-                state: VstState::Loading,
-                has_ui: false,
-                params: Vec::new(),
-            })
-            .collect();
+        let (load, runtime) = rack::load_command(cfg);
+        let _ = writeln!(stdin, "{load}");
         self.vsts.insert(
             id,
             VstSlot {
@@ -492,90 +415,18 @@ impl FxManager {
             return;
         };
         if let Some(stdin) = slot.stdin.as_mut() {
-            let msg = serde_json::json!({
-                "cmd": "set", "cfg_id": cfg_id, "param": index, "value": value,
-            });
-            let _ = writeln!(stdin, "{msg}");
+            let _ = writeln!(stdin, "{}", rack::set_command(cfg_id, index, value));
         }
         // Mirror into the runtime cache so a dialog rebuild shows the value.
-        if let Some(rt) = slot.runtime.iter_mut().find(|r| r.cfg_id == cfg_id)
-            && let Some(p) = rt.params.iter_mut().find(|p| p.index == index) {
-                p.value = value;
-            }
+        rack::mirror_param(&mut slot.runtime, cfg_id, index, value);
     }
 
     /// Process a protocol line from a helper.
     pub fn handle_vst_reply(&mut self, id: u64, line: &str) -> VstReplyOutcome {
-        let mut outcome = VstReplyOutcome::default();
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            return outcome;
-        };
-        let Some(slot) = self.vsts.get_mut(&id) else {
-            return outcome;
-        };
-        match v["reply"].as_str() {
-            Some("loaded") => {
-                for item in v["plugins"].as_array().into_iter().flatten() {
-                    let Some(cfg_id) = item["cfg_id"].as_u64() else {
-                        continue;
-                    };
-                    let Some(rt) = slot.runtime.iter_mut().find(|r| r.cfg_id == cfg_id)
-                    else {
-                        continue;
-                    };
-                    if item["ok"].as_bool() == Some(true) {
-                        rt.state = VstState::Loaded;
-                        rt.has_ui = item["has_ui"].as_bool().unwrap_or(false);
-                        rt.params = item["params"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|p| {
-                                Some(VstParamInfo {
-                                    index: p["index"].as_u64()? as u32,
-                                    name: p["name"]
-                                        .as_str()
-                                        .unwrap_or("Parameter")
-                                        .to_string(),
-                                    min: p["min"].as_f64().unwrap_or(0.0),
-                                    max: p["max"].as_f64().unwrap_or(1.0),
-                                    value: p["value"].as_f64().unwrap_or(0.0),
-                                    toggled: p["toggled"].as_bool().unwrap_or(false),
-                                    integer: p["integer"].as_bool().unwrap_or(false),
-                                })
-                            })
-                            .collect();
-                    } else {
-                        rt.state = VstState::Failed(
-                            item["error"]
-                                .as_str()
-                                .unwrap_or("could not load plugin")
-                                .to_string(),
-                        );
-                    }
-                }
-                outcome.structure_changed = true;
-            }
-            Some("param") => {
-                // Edited in the plugin's native window; mirror + persist.
-                if let (Some(cfg_id), Some(index), Some(value)) = (
-                    v["cfg_id"].as_u64(),
-                    v["param"].as_u64(),
-                    v["value"].as_f64(),
-                ) {
-                    let index = index as u32;
-                    if let Some(rt) =
-                        slot.runtime.iter_mut().find(|r| r.cfg_id == cfg_id)
-                        && let Some(p) = rt.params.iter_mut().find(|p| p.index == index)
-                        {
-                            p.value = value;
-                        }
-                    outcome.params.push((cfg_id, index, value));
-                }
-            }
-            _ => {}
+        match self.vsts.get_mut(&id) {
+            Some(slot) => rack::handle_reply(&mut slot.runtime, line),
+            None => VstReplyOutcome::default(),
         }
-        outcome
     }
 
     /// Open (or close) a plugin's own editor window inside the helper.
@@ -584,8 +435,7 @@ impl FxManager {
             return;
         };
         if let Some(stdin) = slot.stdin.as_mut() {
-            let msg = serde_json::json!({ "cmd": "show_ui", "cfg_id": cfg_id, "on": on });
-            let _ = writeln!(stdin, "{msg}");
+            let _ = writeln!(stdin, "{}", rack::show_ui_command(cfg_id, on));
         }
     }
 
