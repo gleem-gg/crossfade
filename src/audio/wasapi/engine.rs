@@ -1,7 +1,8 @@
 //! The real-time mixing engine: one thread that pulls every channel's input
-//! from WASAPI, mixes the Monitor/Stream/VOD buses and delivers them — the
-//! monitor bus to a hardware output, the stream and VOD buses to the
-//! Crossfade driver's virtual microphones.
+//! from WASAPI, mixes one bus per configured mix and delivers each — to a
+//! hardware output (the Monitor mix, and any other hardware-output mix) or
+//! to one of the Crossfade driver's virtual microphones (the Stream mix and
+//! any other microphone mix).
 //!
 //! The mix clock is the performance counter, which is also what the virtual
 //! driver's endpoints run on, so the microphones never drift against the
@@ -34,7 +35,7 @@ use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
 use windows::core::{HSTRING, PCWSTR, w};
 
 use super::driver::{DriverRole, MicFeed};
-use crate::audio::LevelTarget;
+use crate::audio::{LevelTarget, MixId};
 
 pub const RATE: u32 = 48_000;
 const TICK: Duration = Duration::from_millis(5);
@@ -43,9 +44,9 @@ const BUFFER_HNS: i64 = 1_000_000;
 /// Capture FIFO slack aimed for, in frames (5 ms): headroom for scheduling
 /// jitter beyond the 10 ms packet cadence of shared-mode capture.
 const INPUT_TARGET: usize = 240;
-/// Frames kept queued in the monitor device's own buffer (20 ms).
+/// Frames kept queued in an output device's own buffer (20 ms).
 const OUTPUT_PADDING: u32 = 960;
-/// Monitor FIFO slack aimed for (5 ms).
+/// Output FIFO slack aimed for (5 ms).
 const OUTPUT_TARGET: usize = 240;
 /// Never produce more than this per tick, even after a stall (100 ms).
 const MAX_BLOCK: usize = 4800;
@@ -64,15 +65,27 @@ pub enum InputSpec {
     Loopback(String),
 }
 
+/// Where a mix bus goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MixOut {
+    /// A hardware render endpoint (`None` = nowhere right now, e.g. the
+    /// configured device is unplugged and there is no usable default).
+    Output(Option<String>),
+    /// One of the driver's virtual microphones (0-based mic slot).
+    Mic(u8),
+}
+
 pub enum Command {
     SetInput { id: u64, input: Option<InputSpec> },
-    /// Linear send gains into [monitor, stream, vod].
-    SetGains { id: u64, gains: [f32; 3] },
+    /// Linear send gains into each mix; mixes not listed get silence.
+    SetGains { id: u64, gains: Vec<(MixId, f32)> },
     Remove(u64),
-    /// Render endpoint for the monitor mix (`None` = monitor off).
-    SetMonitor(Option<String>),
-    SetMonitorGain(f32),
-    SetVod(bool),
+    /// Every mix and where it goes. Buses not listed are dropped; buses
+    /// whose destination did not change keep their streams.
+    SetMixes(Vec<(MixId, MixOut)>),
+    /// Master gain of a hardware-output mix (microphone mixes have their
+    /// master folded into the send gains).
+    SetMasterGain { mix: MixId, gain: f32 },
     Shutdown,
 }
 
@@ -427,10 +440,16 @@ struct Input {
     /// Last error reported for this input, so retries stay quiet.
     failed: bool,
     fifo: Elastic,
-    /// Current and requested send gains; ramped per block (no zipper noise).
-    gains: [f32; 3],
-    target: [f32; 3],
+    /// Current and requested send gain per mix; ramped per block (no
+    /// zipper noise).
+    sends: HashMap<MixId, SendGain>,
     peak: [f32; 2],
+}
+
+#[derive(Clone, Copy, Default)]
+struct SendGain {
+    gain: f32,
+    target: f32,
 }
 
 impl Input {
@@ -441,21 +460,63 @@ impl Input {
             retry_at: Instant::now(),
             failed: false,
             fifo: Elastic::new(INPUT_TARGET),
-            gains: [0.0; 3],
-            target: [0.0; 3],
+            sends: HashMap::new(),
             peak: [0.0; 2],
         }
     }
 }
 
-struct Monitor {
+/// A bus delivered to a hardware output.
+struct Output {
     device: Option<String>,
     stream: Option<RenderStream>,
     retry_at: Instant,
     failed: bool,
     fifo: Elastic,
+}
+
+impl Output {
+    fn new(device: Option<String>) -> Self {
+        Self {
+            device,
+            stream: None,
+            retry_at: Instant::now(),
+            failed: false,
+            fifo: Elastic::new(OUTPUT_TARGET),
+        }
+    }
+}
+
+enum BusOut {
+    Output(Output),
+    Mic(Mic),
+}
+
+impl BusOut {
+    fn new(out: &MixOut) -> Self {
+        match out {
+            MixOut::Output(device) => BusOut::Output(Output::new(device.clone())),
+            MixOut::Mic(slot) => BusOut::Mic(Mic::new(DriverRole::Mic(*slot))),
+        }
+    }
+
+    fn matches(&self, out: &MixOut) -> bool {
+        match (self, out) {
+            (BusOut::Output(o), MixOut::Output(device)) => o.device == *device,
+            (BusOut::Mic(m), MixOut::Mic(slot)) => m.role == DriverRole::Mic(*slot),
+            _ => false,
+        }
+    }
+}
+
+/// One mix: its sum for the current block, destination and master gain.
+struct Bus {
+    id: MixId,
+    out: BusOut,
+    buf: Vec<Frame>,
     gain: f32,
     gain_target: f32,
+    peak: [f32; 2],
 }
 
 struct Mic {
@@ -490,11 +551,7 @@ struct State {
     enumerator: IMMDeviceEnumerator,
     events: Sender<EngineEvent>,
     inputs: HashMap<u64, Input>,
-    monitor: Monitor,
-    vod: bool,
-    stream_mic: Mic,
-    vod_mic: Mic,
-    bus_peak: [[f32; 2]; 3],
+    buses: Vec<Bus>,
 }
 
 impl State {
@@ -515,22 +572,50 @@ impl State {
                 }
             }
             Command::SetGains { id, gains } => {
-                self.inputs.entry(id).or_insert_with(Input::new).target = gains;
+                let input = self.inputs.entry(id).or_insert_with(Input::new);
+                for send in input.sends.values_mut() {
+                    send.target = 0.0;
+                }
+                for (mix, gain) in gains {
+                    input.sends.entry(mix).or_default().target = gain;
+                }
             }
             Command::Remove(id) => {
                 self.inputs.remove(&id);
             }
-            Command::SetMonitor(device) => {
-                if self.monitor.device != device {
-                    self.monitor.device = device;
-                    self.monitor.stream = None;
-                    self.monitor.failed = false;
-                    self.monitor.retry_at = Instant::now();
-                    self.monitor.fifo.clear();
+            Command::SetMixes(mixes) => {
+                let mut old: Vec<Bus> = std::mem::take(&mut self.buses);
+                for (id, out) in mixes {
+                    let bus = match old.iter().position(|b| b.id == id) {
+                        Some(i) => {
+                            let mut bus = old.swap_remove(i);
+                            if !bus.out.matches(&out) {
+                                bus.out = BusOut::new(&out);
+                            }
+                            bus
+                        }
+                        None => Bus {
+                            id,
+                            out: BusOut::new(&out),
+                            buf: Vec::new(),
+                            gain: 0.0,
+                            gain_target: 1.0,
+                            peak: [0.0; 2],
+                        },
+                    };
+                    self.buses.push(bus);
+                }
+                // Sends are kept even for mixes without a bus: a microphone
+                // mix that only gets its bus later (a driver with more
+                // microphones appeared) must play at the levels already
+                // sent. Sends into removed mixes go silent with the next
+                // SetGains, which no longer lists them.
+            }
+            Command::SetMasterGain { mix, gain } => {
+                if let Some(bus) = self.buses.iter_mut().find(|b| b.id == mix) {
+                    bus.gain_target = gain;
                 }
             }
-            Command::SetMonitorGain(g) => self.monitor.gain_target = g,
-            Command::SetVod(on) => self.vod = on,
             Command::Shutdown => {}
         }
     }
@@ -560,11 +645,16 @@ impl State {
                 }
             }
         }
-        let m = &mut self.monitor;
-        if let Some(device) = &m.device
-            && m.stream.is_none()
-            && now >= m.retry_at
-        {
+        for bus in &mut self.buses {
+            let BusOut::Output(m) = &mut bus.out else {
+                continue;
+            };
+            let Some(device) = &m.device else {
+                continue;
+            };
+            if m.stream.is_some() || now < m.retry_at {
+                continue;
+            }
             m.retry_at = now + RETRY_INTERVAL;
             match RenderStream::open(&self.enumerator, device) {
                 Ok(s) => {
@@ -574,7 +664,7 @@ impl State {
                 }
                 Err(e) => {
                     if !m.failed {
-                        warnings.push(format!("could not open the monitor output: {e}"));
+                        warnings.push(format!("could not open output {device}: {e}"));
                     }
                     m.failed = true;
                 }
@@ -587,11 +677,10 @@ impl State {
 
     /// Produce `n` frames of every bus and deliver them.
     fn process(&mut self, n: usize, now: Instant, scratch: &mut Scratch) {
-        for bus in &mut scratch.buses {
-            bus.clear();
-            bus.resize(n, [0.0; 2]);
+        for bus in &mut self.buses {
+            bus.buf.clear();
+            bus.buf.resize(n, [0.0; 2]);
         }
-        let vod = self.vod;
         for input in self.inputs.values_mut() {
             if let Some(stream) = &input.stream
                 && stream.drain(&mut input.fifo).is_err()
@@ -606,63 +695,63 @@ impl State {
                 input.peak[0] = input.peak[0].max(f[0].abs());
                 input.peak[1] = input.peak[1].max(f[1].abs());
             }
-            let buses = if vod { 3 } else { 2 };
-            for (b, bus) in scratch.buses.iter_mut().enumerate().take(buses) {
-                let (from, to) = (input.gains[b], input.target[b]);
+            for bus in &mut self.buses {
+                let Some(send) = input.sends.get_mut(&bus.id) else {
+                    continue;
+                };
+                let (from, to) = (send.gain, send.target);
+                send.gain = to;
                 if from == 0.0 && to == 0.0 {
                     continue;
                 }
                 let step = (to - from) / n as f32;
-                for (i, (dst, src)) in bus.iter_mut().zip(&scratch.block).enumerate() {
+                for (i, (dst, src)) in bus.buf.iter_mut().zip(&scratch.block).enumerate() {
                     let g = from + step * i as f32;
                     dst[0] += src[0] * g;
                     dst[1] += src[1] * g;
                 }
             }
-            input.gains = input.target;
         }
 
-        for (b, bus) in scratch.buses.iter().enumerate() {
-            for f in bus {
-                self.bus_peak[b][0] = self.bus_peak[b][0].max(f[0].abs());
-                self.bus_peak[b][1] = self.bus_peak[b][1].max(f[1].abs());
+        for bus in &mut self.buses {
+            for f in &bus.buf {
+                bus.peak[0] = bus.peak[0].max(f[0].abs());
+                bus.peak[1] = bus.peak[1].max(f[1].abs());
             }
-        }
-
-        // Monitor: master gain, then out through the device's FIFO.
-        let m = &mut self.monitor;
-        if m.stream.is_some() {
-            let (from, to) = (m.gain, m.gain_target);
-            let step = (to - from) / n as f32;
-            m.fifo.push(scratch.buses[0].iter().enumerate().map(|(i, f)| {
-                let g = from + step * i as f32;
-                [f[0] * g, f[1] * g]
-            }));
-            m.gain = to;
-            let result = m.stream.as_ref().map(|s| -> windows::core::Result<()> {
-                let want = s.wanted()?;
-                if want > 0 {
-                    m.fifo.pull(want, &mut scratch.block);
-                    s.write(&scratch.block)?;
+            match &mut bus.out {
+                // Hardware output: master gain, then out through the
+                // device's FIFO.
+                BusOut::Output(m) => {
+                    let (from, to) = (bus.gain, bus.gain_target);
+                    bus.gain = to;
+                    if m.stream.is_none() {
+                        continue;
+                    }
+                    let step = (to - from) / n as f32;
+                    m.fifo.push(bus.buf.iter().enumerate().map(|(i, f)| {
+                        let g = from + step * i as f32;
+                        [f[0] * g, f[1] * g]
+                    }));
+                    let result = m.stream.as_ref().map(|s| -> windows::core::Result<()> {
+                        let want = s.wanted()?;
+                        if want > 0 {
+                            m.fifo.pull(want, &mut scratch.block);
+                            s.write(&scratch.block)?;
+                        }
+                        Ok(())
+                    });
+                    if let Some(Err(_)) = result {
+                        m.stream = None;
+                        m.retry_at = now + RETRY_INTERVAL;
+                    }
                 }
-                Ok(())
-            });
-            if let Some(Err(_)) = result {
-                m.stream = None;
-                m.retry_at = now + RETRY_INTERVAL;
+                BusOut::Mic(mic) => mic.push(&bus.buf, now),
             }
-        } else {
-            m.gain = m.gain_target;
-        }
-
-        self.stream_mic.push(&scratch.buses[1], now);
-        if vod {
-            self.vod_mic.push(&scratch.buses[2], now);
         }
     }
 
     fn report_levels(&mut self) {
-        let mut levels = Vec::with_capacity(self.inputs.len() + 3);
+        let mut levels = Vec::with_capacity(self.inputs.len() + self.buses.len());
         for (id, input) in &mut self.inputs {
             let mono = input.stream.as_ref().is_some_and(|s| s.channels == 1);
             let v = if mono {
@@ -673,22 +762,17 @@ impl State {
             levels.push((LevelTarget::Channel(*id), v));
             input.peak = [0.0; 2];
         }
-        let targets = [LevelTarget::MonitorMix, LevelTarget::StreamMix, LevelTarget::VodMix];
-        for (b, target) in targets.iter().enumerate() {
-            if b == 2 && !self.vod {
-                continue;
-            }
-            let p = self.bus_peak[b];
-            levels.push((*target, vec![f64::from(p[0]), f64::from(p[1])]));
+        for bus in &mut self.buses {
+            let p = bus.peak;
+            levels.push((LevelTarget::Mix(bus.id), vec![f64::from(p[0]), f64::from(p[1])]));
+            bus.peak = [0.0; 2];
         }
-        self.bus_peak = [[0.0; 2]; 3];
         let _ = self.events.send(EngineEvent::Levels(levels));
     }
 }
 
 #[derive(Default)]
 struct Scratch {
-    buses: [Vec<Frame>; 3],
     block: Vec<Frame>,
 }
 
@@ -713,19 +797,7 @@ fn run(commands: Receiver<Command>, events: Sender<EngineEvent>) {
         enumerator,
         events,
         inputs: HashMap::new(),
-        monitor: Monitor {
-            device: None,
-            stream: None,
-            retry_at: Instant::now(),
-            failed: false,
-            fifo: Elastic::new(OUTPUT_TARGET),
-            gain: 0.0,
-            gain_target: 0.0,
-        },
-        vod: false,
-        stream_mic: Mic::new(DriverRole::StreamMic),
-        vod_mic: Mic::new(DriverRole::VodMic),
-        bus_peak: [[0.0; 2]; 3],
+        buses: Vec::new(),
     };
     let mut scratch = Scratch::default();
     let start = Instant::now();

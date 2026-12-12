@@ -3,14 +3,13 @@ use std::cell::RefCell;
 use adw::prelude::*;
 use gtk::glib;
 
-use crate::config::{Assignment, ChannelConfig, Config};
+use crate::config::{Assignment, ChannelConfig, Config, MixConfig};
 
-/// Sidebar summarizing the virtual devices and what feeds each channel.
+/// Sidebar summarizing the mixes and what feeds each channel.
 pub struct Sidebar {
     pub root: gtk::ScrolledWindow,
-    monitor_row: adw::ActionRow,
-    stream_row: adw::ActionRow,
-    vod_row: adw::ActionRow,
+    outputs_group: adw::PreferencesGroup,
+    mix_rows: RefCell<Vec<(adw::ActionRow, gtk::Image)>>,
     channels_group: adw::PreferencesGroup,
     channel_rows: RefCell<Vec<adw::ActionRow>>,
 }
@@ -18,33 +17,8 @@ pub struct Sidebar {
 impl Sidebar {
     pub fn new() -> Self {
         let outputs_group = adw::PreferencesGroup::builder()
-            .title("Virtual Outputs")
+            .title("Mixes")
             .build();
-
-        let monitor_row = adw::ActionRow::builder()
-            .title("Monitor Mix")
-            .subtitle("Not routed")
-            .build();
-        monitor_row.add_prefix(&gtk::Image::from_icon_name("audio-headphones-symbolic"));
-        outputs_group.add(&monitor_row);
-
-        let stream_row = adw::ActionRow::builder()
-            .title("Stream Mix")
-            .subtitle("Available as the “Crossfade Stream Mix” microphone in OBS, Discord, etc.")
-            .build();
-        stream_row.add_prefix(&gtk::Image::from_icon_name("audio-input-microphone-symbolic"));
-        outputs_group.add(&stream_row);
-
-        let vod_row = adw::ActionRow::builder()
-            .title("VOD Mix")
-            .subtitle(
-                "Available as the “Crossfade VOD Mix” microphone — use it as a \
-                 second audio track to keep music out of recordings",
-            )
-            .visible(false)
-            .build();
-        vod_row.add_prefix(&gtk::Image::from_icon_name("camera-video-symbolic"));
-        outputs_group.add(&vod_row);
 
         let channels_group = adw::PreferencesGroup::builder()
             .title("Channel Assignments")
@@ -68,24 +42,41 @@ impl Sidebar {
 
         Self {
             root,
-            monitor_row,
-            stream_row,
-            vod_row,
+            outputs_group,
+            mix_rows: RefCell::new(Vec::new()),
             channels_group,
             channel_rows: RefCell::new(Vec::new()),
         }
     }
 
+    /// `mix_where` says where a mix can be found ("Routed to …", "“…”
+    /// microphone"); `describe` what feeds a channel.
     pub fn update(
         &self,
         config: &Config,
-        monitor_device_label: &str,
+        mix_where: &dyn Fn(&MixConfig) -> String,
         describe: &dyn Fn(&ChannelConfig) -> String,
     ) {
-        self.monitor_row
-            .set_subtitle(&format!("Routed to {monitor_device_label}"));
-        let _ = &self.stream_row;
-        self.vod_row.set_visible(config.vod_mix_enabled);
+        {
+            let mut rows = self.mix_rows.borrow_mut();
+            while rows.len() > config.mixes.len() {
+                if let Some((row, _)) = rows.pop() {
+                    self.outputs_group.remove(&row);
+                }
+            }
+            while rows.len() < config.mixes.len() {
+                let row = adw::ActionRow::new();
+                let icon = gtk::Image::new();
+                row.add_prefix(&icon);
+                self.outputs_group.add(&row);
+                rows.push((row, icon));
+            }
+            for ((row, icon), mix) in rows.iter().zip(&config.mixes) {
+                row.set_title(&glib::markup_escape_text(&mix.name));
+                row.set_subtitle(&glib::markup_escape_text(&mix_where(mix)));
+                icon.set_icon_name(Some(super::mix_icon(mix)));
+            }
+        }
 
         let mut rows = self.channel_rows.borrow_mut();
         while rows.len() > config.channels.len() {

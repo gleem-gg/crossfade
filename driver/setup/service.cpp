@@ -95,9 +95,11 @@ static std::wstring CleanName(const char* utf8, int len)
     return out;
 }
 
-// Parse "<slot>\t<name>\n" lines. Unknown slots or malformed lines fail the
-// whole request.
-static bool ParseRequest(const char* data, DWORD size, std::wstring (&names)[CF_RENDER_SLOTS])
+// Parse "<slot>\t<name>\n" (render slot) and "m<slot>\t<name>\n"
+// (microphone slot) lines. Unknown slots or malformed lines fail the whole
+// request.
+static bool ParseRequest(const char* data, DWORD size, std::wstring (&names)[CF_RENDER_SLOTS],
+                         std::wstring (&micNames)[CF_MIC_SLOTS])
 {
     DWORD pos = 0;
     while (pos < size) {
@@ -109,10 +111,25 @@ static bool ParseRequest(const char* data, DWORD size, std::wstring (&names)[CF_
         while (tab < end && data[tab] != '\t') {
             tab++;
         }
-        if (tab == end || tab - pos != 1 || data[pos] < '1' || data[pos] >= '1' + CF_RENDER_SLOTS) {
+        // "<digit>" or "m<digit>" before the tab, nothing else.
+        if (tab == end) {
             return false;
         }
-        names[data[pos] - '1'] = CleanName(data + tab + 1, int(end - tab - 1));
+        const bool mic = tab - pos == 2 && data[pos] == 'm';
+        if (tab - pos != 1 && !mic) {
+            return false;
+        }
+        const char digit = data[tab - 1];
+        const int slots = mic ? CF_MIC_SLOTS : CF_RENDER_SLOTS;
+        if (digit < '1' || digit >= '1' + slots) {
+            return false;
+        }
+        std::wstring name = CleanName(data + tab + 1, int(end - tab - 1));
+        if (mic) {
+            micNames[digit - '1'] = name;
+        } else {
+            names[digit - '1'] = name;
+        }
         pos = end + 1;
     }
     return true;
@@ -185,9 +202,10 @@ static void ServeClients()
             read = WaitIo(pipe, &ov, CLIENT_TIMEOUT_MS, &size);
         }
         std::wstring names[CF_RENDER_SLOTS];
-        bool ok = read && ParseRequest(buffer, size, names);
+        std::wstring micNames[CF_MIC_SLOTS];
+        bool ok = read && ParseRequest(buffer, size, names, micNames);
         if (ok) {
-            NameEndpoints(names, 0, false);
+            NameEndpoints(names, micNames, 0, false);
         }
         const char* reply = ok ? "ok\n" : "error\n";
         ResetEvent(ioEvent);

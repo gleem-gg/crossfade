@@ -1,8 +1,8 @@
 # Gleem Crossfade
 
-A dual-mix virtual audio mixer for Linux, built with GTK4/libadwaita on top of
+A multi-mix virtual audio mixer for Linux, built with GTK4/libadwaita on top of
 PipeWire, with a Windows preview (see [Windows](#windows-preview)). Crossfade routes your microphone, applications, and virtual devices
-into two independent mixes — no special hardware required. Part of the
+into independent mixes — no special hardware required. Part of the
 [Gleem](https://gleem.gg/crossfade?mtm_campaign=github-readme&mtm_source=github&mtm_medium=repo&mtm_content=crossfade-intro&mtm_kwd=crossfade)
 streaming tools.
 
@@ -21,12 +21,22 @@ Every input channel has **two independent faders**:
 This lets you, for example, listen to music loudly while streaming it
 quietly, or hear a voice chat that never reaches your stream at all.
 
-An optional third mix — the **VOD Mix**, enabled from the main menu — adds a
-third fader per channel and a second virtual microphone, **“Crossfade VOD
-Mix”**. In OBS, assign *Crossfade Stream Mix* to your live track and
-*Crossfade VOD Mix* to the recording track, then pull the Music channel to
-zero on the VOD fader: your live audience hears the music, while your
-VOD/recording stays free of DMCA-problematic audio.
+Need more than two? **Add Mix…** in the main menu creates further mixes (up
+to eight in total), each either another virtual microphone or another
+hardware output. A **VOD Mix** microphone, for example, gives OBS a second
+track: assign *Crossfade Stream Mix* to your live track and *Crossfade VOD
+Mix* to the recording track, then pull the Music channel to zero in the VOD
+Mix — your live audience hears the music, while your VOD/recording stays
+free of DMCA-problematic audio. A **Discord Mix** microphone lets your
+friends hear your game without hearing themselves (*Echo protection* mutes
+the Discord channel in it for you), and a hardware-output mix can feed a
+second pair of headphones.
+
+The header switches between two views. **Simple** shows one fader per mix
+for up to three mixes, as before. **Advanced** lists every mix beside the
+mixer: pick one to give each channel a large fader for it (the other mixes'
+levels stay visible underneath), or switch to the **Matrix** to see and set
+every channel's level in every mix at once.
 
 ## Features
 
@@ -57,8 +67,9 @@ VOD/recording stays free of DMCA-problematic audio.
   Browser rose, …) via the color bar above the input selector — and
   right-click it to bind a pad on an RGB pad controller that lights up in
   that color, so the right fader is always easy to find.
-- **Optional VOD Mix**: a third bus (“Crossfade VOD Mix”) for a second OBS
-  audio track, so music can play live but stay out of the VOD/recording.
+- **Any number of mixes** (up to eight): virtual microphones for OBS tracks,
+  Discord or recordings, or hardware outputs, with a Simple and an Advanced
+  (focus and matrix) view.
 - **Master volume and mute** for every mix, plus live level meters
   everywhere.
 - **MIDI controllers**: right-click any fader or mute button and move a
@@ -150,10 +161,11 @@ Crossfade** from your app grid, or run `gleem-crossfade` directly.
 ### Windows (preview)
 
 Crossfade also runs on Windows 10 (2004 or later) and Windows 11. The
-virtual devices come from Crossfade's own audio driver, which provides
-**“Crossfade Stream Mix”** and **“Crossfade VOD Mix”** microphones plus eight
-outputs, one per mixer channel, named after their channels
-(**“Crossfade: Game”**) by a small helper service installed with the driver.
+virtual devices come from Crossfade's own audio driver, which provides six
+microphones — **“Crossfade Stream Mix”** and one for each further
+microphone mix — plus eight outputs, one per mixer channel. A small helper
+service installed with the driver names them after your mixes and channels
+(**“Crossfade VOD Mix”**, **“Crossfade: Game”**).
 Application channels move apps onto their channel's output automatically,
 the same way Windows' *App volume and device preferences* does.
 
@@ -260,25 +272,33 @@ gdbus call --session --dest gg.gleem.Crossfade \
 gdbus call --session --dest gg.gleem.Crossfade \
   --object-path /gg/gleem/Crossfade/Mixer \
   --method gg.gleem.Crossfade.Mixer1.SetMasterVolume monitor 0.5
+
+# Which mixes exist? (key, name, kind)
+gdbus call --session --dest gg.gleem.Crossfade \
+  --object-path /gg/gleem/Crossfade/Mixer \
+  --method gg.gleem.Crossfade.Mixer1.ListMixes
 ```
 
-`GetVolumes` returns the whole mixer state as JSON (per channel: id, name,
-color, input kind, fader linking, and volume/mute for every mix), and the
-`StateChanged` signal fires within about 50 ms of any change — subscribe and
-re-query to keep an external display in sync. `GetLevels` returns the latest
-meter peaks as JSON (`{"channels": {"<id>": [l, r]}, "monitor": […],
-"stream": […], "vod": […]}`, linear 0..1, one value per audio channel); poll
-it while you draw a level meter. Crossfade's own meters show these peaks on a
-−60..0 dBFS scale.
+Mixes are addressed by key: `monitor`, `stream` and `vod` for the built-in
+ones, the number `ListMixes` reports for mixes you added.
+
+`GetVolumes` returns the whole mixer state as JSON (the mixes; per channel:
+id, name, color, input kind, fader linking, and volume/mute for every mix,
+keyed by mix), and the `StateChanged` signal fires within about 50 ms of any
+change — subscribe and re-query to keep an external display in sync.
+`GetLevels` returns the latest meter peaks as JSON (`{"channels": {"<id>":
+[l, r]}, "monitor": […], "stream": […], "vod": […], "<mix key>": […]}`,
+linear 0..1, one value per audio channel); poll it while you draw a level
+meter. Crossfade's own meters show these peaks on a −60..0 dBFS scale.
 
 ## How it works
 
 Crossfade talks to PipeWire through the PulseAudio client API on the GTK
 main loop. It creates one null-sink bus per mix (`Crossfade_Monitor`,
-`Crossfade_Stream`, and `Crossfade_Vod` when the VOD Mix is enabled), routes
-every channel through one loopback stream per mix (each carrying its own
-volume and mute), exposes the stream and VOD buses as real capture devices
-via remap sources, and drives the level meters with low-rate peak-detect
+`Crossfade_Stream`, `Crossfade_Vod`, `Crossfade_Mix3`, …), routes every
+channel through one loopback stream per mix (each carrying its own volume
+and mute), exposes microphone mixes as real capture devices via remap
+sources, plays hardware-output mixes through one more loopback, and drives the level meters with low-rate peak-detect
 streams. All streams carry unique names and opt out of
 session-manager volume/target restoring, so the routing stays exactly as
 configured.

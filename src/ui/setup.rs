@@ -11,7 +11,7 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::glib;
 
-use crate::audio::AudioManager;
+use crate::audio::{AudioManager, MixId};
 use crate::config::{Assignment, ChannelConfig, Config};
 
 /// Everything the dialog needs from the main window.
@@ -130,7 +130,7 @@ pub fn evaluate(config: &Config, manager: &AudioManager) -> Vec<SetupItem> {
         items.push(SetupItem {
             title: "Monitor Output",
             subtitle: format!("Play the Monitor Mix on “{}”", sink.description),
-            ok: config.master.monitor_device.as_deref() == Some(sink.name.as_str()),
+            ok: config.monitor_device().as_deref() == Some(sink.name.as_str()),
             fix: SetupFix::MonitorDevice { sink: sink.name },
         });
     }
@@ -165,10 +165,10 @@ fn apply_fix(deps: &SetupDeps, fix: &SetupFix) {
             let hardware = current
                 .filter(|d| deps.manager.output_sinks().iter().any(|s| &s.name == d));
             if let Some(hardware) = hardware
-                && deps.config.borrow().master.monitor_device.is_none()
+                && deps.config.borrow().monitor_device().is_none()
             {
-                deps.config.borrow_mut().master.monitor_device = Some(hardware);
-                deps.manager.setup_monitor_output();
+                deps.config.borrow_mut().set_monitor_device(Some(hardware));
+                deps.manager.setup_mix_output(MixId::MONITOR);
                 (deps.on_changed)();
             }
             set_default_when_ready(deps.manager.clone(), sink.clone(), true);
@@ -186,8 +186,8 @@ fn apply_fix(deps: &SetupDeps, fix: &SetupFix) {
             (deps.on_changed)();
         }
         SetupFix::MonitorDevice { sink } => {
-            deps.config.borrow_mut().master.monitor_device = Some(sink.clone());
-            deps.manager.setup_monitor_output();
+            deps.config.borrow_mut().set_monitor_device(Some(sink.clone()));
+            deps.manager.setup_mix_output(MixId::MONITOR);
             (deps.on_changed)();
         }
     }

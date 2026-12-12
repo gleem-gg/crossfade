@@ -6,8 +6,9 @@
 //   capture:  [topo: mic bridge -> wave pin] ==> [wave: bridge -> host]
 //   render:   [wave: host -> bridge] ==> [topo: wave pin -> speaker bridge]
 //
-// The two capture endpoints ("Crossfade Stream Mix", "Crossfade VOD Mix")
-// are fed by the app through a private KS property; the render endpoints
+// The capture endpoints ("Crossfade Stream Mix", "Crossfade VOD Mix",
+// "Crossfade Mix 3..6") are fed by the app through a private KS property;
+// the render endpoints
 // ("Crossfade Channel 1..8") discard their audio and are recorded by the
 // app through WASAPI loopback.
 
@@ -38,6 +39,16 @@ const CF_ENDPOINT g_Endpoints[] = {
      {0xc3964751, 0x0836, 0x44a2, {0x9e, 0xe3, 0x05, 0xe0, 0x4e, 0x42, 0x1f, 0x08}}},
     {CfKind::Render, L"CfWaveCh8", L"CfTopoCh8",
      {0xc3964751, 0x0836, 0x44a2, {0x9e, 0xe3, 0x05, 0xe0, 0x4e, 0x42, 0x1f, 0x09}}},
+    // Added after the render slots so existing endpoints keep their
+    // place (and their Windows endpoint ids) across the driver update.
+    {CfKind::Capture, L"CfWaveMic3", L"CfTopoMic3",
+     {0xc3964751, 0x0836, 0x44a2, {0x9e, 0xe3, 0x05, 0xe0, 0x4e, 0x42, 0x1f, 0x0a}}},
+    {CfKind::Capture, L"CfWaveMic4", L"CfTopoMic4",
+     {0xc3964751, 0x0836, 0x44a2, {0x9e, 0xe3, 0x05, 0xe0, 0x4e, 0x42, 0x1f, 0x0b}}},
+    {CfKind::Capture, L"CfWaveMic5", L"CfTopoMic5",
+     {0xc3964751, 0x0836, 0x44a2, {0x9e, 0xe3, 0x05, 0xe0, 0x4e, 0x42, 0x1f, 0x0c}}},
+    {CfKind::Capture, L"CfWaveMic6", L"CfTopoMic6",
+     {0xc3964751, 0x0836, 0x44a2, {0x9e, 0xe3, 0x05, 0xe0, 0x4e, 0x42, 0x1f, 0x0d}}},
 };
 const ULONG g_EndpointCount = ARRAYSIZE(g_Endpoints);
 

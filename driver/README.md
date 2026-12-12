@@ -5,8 +5,9 @@ virtual devices PipeWire provides on Linux:
 
 | Endpoint | Kind | Purpose |
 | --- | --- | --- |
-| Crossfade Stream Mix | microphone | the Stream Mix, for OBS/Discord |
-| Crossfade VOD Mix | microphone | the optional VOD Mix |
+| Crossfade Stream Mix | microphone | the Stream Mix, for OBS/Discord (mic slot 1) |
+| Crossfade VOD Mix | microphone | the VOD Mix, or any other microphone mix (slot 2) |
+| Crossfade Mix 3 … 6 | microphone | further microphone mixes (slots 3…6) |
 | Crossfade Channel 1 … 8 | speakers | one per mixer channel; apps play into them |
 
 The microphones are fed by the app through a private KS property
@@ -64,8 +65,8 @@ Remove everything again with `.\crossfade-driver-setup.exe uninstall`.
 
 Windows names speaker-type endpoints generically, so all eight outputs
 would appear as "Speakers". The setup tool names them "Crossfade Channel
-1…8" after installing; `crossfade-driver-setup name-endpoints` resets them
-to those names.
+1…8", and the microphones by their slot, after installing;
+`crossfade-driver-setup name-endpoints` resets them to those names.
 
 Renaming an endpoint needs administrator rights, so the app cannot name the
 outputs after its channels itself. The **naming service**
@@ -73,10 +74,11 @@ outputs after its channels itself. The **naming service**
 app: a LocalSystem service, installed to
 `%ProgramFiles%\Gleem Crossfade\crossfade-driver-setup.exe` and run as
 `… service`, that listens on `\\.\pipe\GleemCrossfadeEndpointNames`. The
-app sends the wanted name of every slot ("Crossfade: Game"; empty = the
-default) whenever Windows' names differ from its channels. The service
-only ever renames the driver's own render endpoints (recognized by their
-KS filter, not their name), cleans and caps names at 64 characters, and
+app sends the wanted name of every render slot ("Crossfade: Game") and
+microphone slot ("Crossfade Discord Mix"; empty = the default) whenever
+Windows' names differ from its channels and mixes. The service only ever
+renames the driver's own endpoints (recognized by their KS filter, not
+their name), cleans and caps names at 64 characters, and
 drops clients that stall. `install-service` adds it to an existing install;
 `uninstall` removes it. Windows' Sound settings may show new names only
 after being reopened.

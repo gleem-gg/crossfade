@@ -16,46 +16,91 @@ mod wasapi;
 #[cfg(windows)]
 pub use wasapi::WasapiManager as AudioManager;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Mix {
-    Monitor,
-    Stream,
-    /// Optional third bus for a VOD-safe recording track.
-    Vod,
-}
+/// Stable identifier of one mix bus. The three mixes Crossfade always had
+/// keep fixed ids — Monitor 0, Stream 1, VOD 2 — so configs, MIDI bindings
+/// and D-Bus clients written before mixes became user-defined keep working:
+/// those ids also (de)serialize as their old names "monitor" / "stream" /
+/// "vod"; every other mix as its number.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct MixId(pub u32);
 
-impl Mix {
-    pub fn label(&self) -> &'static str {
+impl MixId {
+    pub const MONITOR: MixId = MixId(0);
+    pub const STREAM: MixId = MixId(1);
+    pub const VOD: MixId = MixId(2);
+
+    /// The serde/D-Bus key: "monitor" | "stream" | "vod" for the built-in
+    /// ids, the decimal id otherwise.
+    pub fn key(self) -> String {
         match self {
-            Mix::Monitor => "Monitor",
-            Mix::Stream => "Stream",
-            Mix::Vod => "VOD",
+            MixId::MONITOR => "monitor".to_string(),
+            MixId::STREAM => "stream".to_string(),
+            MixId::VOD => "vod".to_string(),
+            MixId(n) => n.to_string(),
         }
     }
 
-    /// Parse the serde/D-Bus name ("monitor" | "stream" | "vod").
-    pub fn from_key(key: &str) -> Option<Mix> {
+    /// Parse a key as produced by [`MixId::key`].
+    pub fn from_key(key: &str) -> Option<MixId> {
         match key {
-            "monitor" => Some(Mix::Monitor),
-            "stream" => Some(Mix::Stream),
-            "vod" => Some(Mix::Vod),
-            _ => None,
+            "monitor" => Some(MixId::MONITOR),
+            "stream" => Some(MixId::STREAM),
+            "vod" => Some(MixId::VOD),
+            _ => key.parse().ok().map(MixId),
         }
+    }
+}
+
+impl serde::Serialize for MixId {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            MixId::MONITOR | MixId::STREAM | MixId::VOD => s.serialize_str(&self.key()),
+            MixId(n) => s.serialize_u32(n),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for MixId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = MixId;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a mix name or id")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<MixId, E> {
+                MixId::from_key(v).ok_or_else(|| E::custom(format!("unknown mix {v:?}")))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<MixId, E> {
+                u32::try_from(v)
+                    .map(MixId)
+                    .map_err(|_| E::custom("mix id out of range"))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<MixId, E> {
+                u32::try_from(v)
+                    .map(MixId)
+                    .map_err(|_| E::custom("mix id out of range"))
+            }
+        }
+        d.deserialize_any(Visitor)
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum LevelTarget {
     Channel(u64),
-    MonitorMix,
-    StreamMix,
-    VodMix,
+    /// A mix bus (what it delivers, before the output's master level on
+    /// hardware-output mixes).
+    Mix(MixId),
 }
 
 #[derive(Clone, Debug)]
 pub enum AudioEvent {
-    /// Connected and both virtual mix sinks exist.
+    /// Connected and the mix buses exist.
     Ready,
     Failed(String),
     DevicesChanged,
