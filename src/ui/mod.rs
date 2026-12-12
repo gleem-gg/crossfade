@@ -334,27 +334,45 @@ pub struct MeterPair {
     pub root: gtk::Box,
     left: Meter,
     right: Meter,
+    /// Always show both bars (mix buses are stereo), so the meter never
+    /// changes height and shifts the layout around it.
+    always_stereo: bool,
 }
 
 impl MeterPair {
     /// Feed measured peaks: one value for mono, two for stereo.
     pub fn set_levels(&self, values: &[f64]) {
-        let stereo = values.len() >= 2;
+        let stereo = self.always_stereo || values.len() >= 2;
         self.right.widget.set_visible(stereo);
         self.left.set_value(values.first().copied().unwrap_or(0.0));
-        self.right.set_value(if stereo { values[1] } else { 0.0 });
+        self.right.set_value(values.get(1).copied().filter(|_| stereo).unwrap_or(0.0));
     }
 }
 
-/// A stereo (left/right) audio level meter, dBFS-scaled like `meter_bar`.
+/// A stereo (left/right) audio level meter, dBFS-scaled like `meter_bar`,
+/// for a channel: it shows one bar while the source is mono.
 pub fn meter_pair() -> MeterPair {
+    new_meter_pair(false)
+}
+
+/// A mix bus's level meter: always two bars.
+pub fn bus_meter() -> MeterPair {
+    new_meter_pair(true)
+}
+
+fn new_meter_pair(always_stereo: bool) -> MeterPair {
     let left = meter_bar();
     let right = meter_bar();
-    right.widget.set_visible(false);
+    right.widget.set_visible(always_stereo);
     let root = gtk::Box::new(gtk::Orientation::Vertical, 2);
     root.append(&left.widget);
     root.append(&right.widget);
-    MeterPair { root, left, right }
+    MeterPair {
+        root,
+        left,
+        right,
+        always_stereo,
+    }
 }
 
 /// A horizontal audio level meter carrying a fixed green → yellow → red

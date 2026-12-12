@@ -13,7 +13,7 @@ use crate::config::{ChannelConfig, Config, MidiTarget, MAX_MIXES};
 
 use super::mix_list::{mix_menu, simple_tag, MixWhere};
 use super::outputs::attach_learn;
-use super::{level_text, meter_bar, meter_pair, mix_class, Meter, MeterPair};
+use super::{level_text, meter_bar, bus_meter, mix_class, Meter, MeterPair};
 
 type SendVolumeHook = Rc<dyn Fn(u64, MixId, f64)>;
 type SendMuteHook = Rc<dyn Fn(u64, MixId, bool)>;
@@ -25,6 +25,8 @@ pub struct MatrixHooks {
     pub mute: Option<SendMuteHook>,
     pub master_volume: Option<Rc<dyn Fn(MixId, f64)>>,
     pub master_mute: Option<Rc<dyn Fn(MixId, bool)>>,
+    /// A channel's fader linking was toggled.
+    pub link: Option<Rc<dyn Fn(u64, bool)>>,
     pub learn: Option<Rc<dyn Fn(MidiTarget)>>,
 }
 
@@ -48,6 +50,7 @@ pub struct Matrix {
     cells: RefCell<HashMap<(u64, MixId), SendCell>>,
     masters: RefCell<HashMap<MixId, MasterCell>>,
     meters: RefCell<HashMap<u64, Meter>>,
+    links: RefCell<HashMap<u64, gtk::ToggleButton>>,
     add_channel: gtk::MenuButton,
     guard: Rc<Cell<bool>>,
     pub hooks: Rc<RefCell<MatrixHooks>>,
@@ -104,6 +107,7 @@ impl Matrix {
             cells: RefCell::new(HashMap::new()),
             masters: RefCell::new(HashMap::new()),
             meters: RefCell::new(HashMap::new()),
+            links: RefCell::new(HashMap::new()),
             add_channel,
             guard: Rc::new(Cell::new(false)),
             hooks: Rc::default(),
@@ -129,6 +133,7 @@ impl Matrix {
         self.cells.borrow_mut().clear();
         self.masters.borrow_mut().clear();
         self.meters.borrow_mut().clear();
+        self.links.borrow_mut().clear();
         self.add_channel.set_visible(can_add_channel);
 
         let corner = gtk::Label::builder()
@@ -258,8 +263,33 @@ impl Matrix {
             head.set_width_request(220);
             head.append(&bar);
             head.append(&text);
+            // Same as the strip's link button: one level for every mix.
+            let link = gtk::ToggleButton::builder()
+                .icon_name("insert-link-symbolic")
+                .valign(gtk::Align::Center)
+                .active(ch.linked)
+                .tooltip_text(format!("Link {}’s Levels in All Mixes", ch.name))
+                .build();
+            link.add_css_class("flat");
+            link.add_css_class("circular");
+            {
+                let id = ch.id;
+                let guard = self.guard.clone();
+                let hooks = self.hooks.clone();
+                link.connect_toggled(move |btn| {
+                    if guard.get() {
+                        return;
+                    }
+                    let hook = hooks.borrow().link.clone();
+                    if let Some(hook) = hook {
+                        hook(id, btn.is_active());
+                    }
+                });
+            }
+            head.append(&link);
             self.grid.attach(&head, 0, row, 1, 1);
             self.meters.borrow_mut().insert(ch.id, meter);
+            self.links.borrow_mut().insert(ch.id, link);
 
             for (col, mix) in cfg.mixes.iter().enumerate() {
                 let cell = self.build_cell(ch.id, mix.id, &mix.name, &ch.name);
@@ -298,7 +328,7 @@ impl Matrix {
             top.append(&out);
             top.append(&value);
             top.append(&mute);
-            let level = meter_pair();
+            let level = bus_meter();
             let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
             scale.set_draw_value(false);
             scale.add_css_class(&mix_class(id));
@@ -424,6 +454,11 @@ impl Matrix {
                 cell.root.add_css_class("muted");
             } else {
                 cell.root.remove_css_class("muted");
+            }
+        }
+        for (id, link) in self.links.borrow().iter() {
+            if let Some(ch) = cfg.channel(*id) {
+                link.set_active(ch.linked);
             }
         }
         for (mix, cell) in self.masters.borrow().iter() {

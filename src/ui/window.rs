@@ -700,10 +700,11 @@ fn set_linked(app: &Rc<App>, id: u64, linked: bool) {
             return;
         };
         ch.linked = linked;
-        ch.send(lead).volume
+        (lead, ch.send(lead).volume)
     };
+    // Linking aligns every mix on the lead mix's level.
     if linked {
-        set_send_volume(app, id, MixId::MONITOR, lead);
+        set_send_volume(app, id, lead.0, lead.1);
     }
     sync_values(app);
     schedule_save(app);
@@ -1431,6 +1432,12 @@ fn wire_mix_views(app: &Rc<App>) {
         hooks.mute = Some(Rc::new(move |id, mix, muted| {
             if let Some(app) = weak.upgrade() {
                 set_send_mute(&app, id, mix, Some(muted));
+            }
+        }));
+        let weak = Rc::downgrade(app);
+        hooks.link = Some(Rc::new(move |id, linked| {
+            if let Some(app) = weak.upgrade() {
+                set_linked(&app, id, linked);
             }
         }));
         let weak = Rc::downgrade(app);

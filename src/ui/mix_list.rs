@@ -11,7 +11,7 @@ use gtk::gio;
 use crate::audio::MixId;
 use crate::config::{Config, MidiTarget, MixConfig, MAX_MIXES};
 
-use super::{level_text, meter_bar, meter_pair, mix_class, mix_icon, mute_button, Meter, MeterPair};
+use super::{level_text, meter_bar, bus_meter, mix_class, mix_icon, mute_button, Meter, MeterPair};
 
 /// Where a mix can be found, as `window.rs` describes it ("Virtual
 /// microphone · “Crossfade Stream Mix”").
@@ -258,7 +258,7 @@ pub struct MixHeader {
     accent: gtk::Box,
     title: gtk::Label,
     subtitle: gtk::Label,
-    master: gtk::Box,
+    master_slot: gtk::Stack,
     level: MeterPair,
     scale: gtk::Scale,
     value: gtk::Label,
@@ -291,7 +291,7 @@ impl MixHeader {
         titles.append(&title);
         titles.append(&subtitle);
 
-        let level = meter_pair();
+        let level = bus_meter();
         let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
         scale.set_draw_value(false);
         scale.set_size_request(180, -1);
@@ -338,7 +338,12 @@ impl MixHeader {
             .build();
         root.append(&accent);
         root.append(&titles);
-        root.append(&master);
+        // The routing title hides the master controls but keeps their room,
+        // so switching between Faders and Matrix never resizes the header.
+        let master_slot = gtk::Stack::new();
+        master_slot.add_named(&master, Some("master"));
+        master_slot.add_named(&gtk::Box::new(gtk::Orientation::Horizontal, 0), Some("none"));
+        root.append(&master_slot);
         root.append(&view);
 
         let me = Self {
@@ -346,7 +351,7 @@ impl MixHeader {
             accent,
             title,
             subtitle,
-            master,
+            master_slot,
             level,
             scale,
             value,
@@ -411,7 +416,7 @@ impl MixHeader {
     /// Matrix mode: a title for the whole routing table instead of one mix.
     pub fn show_routing(&self) {
         self.accent.set_visible(false);
-        self.master.set_visible(false);
+        self.master_slot.set_visible_child_name("none");
         self.title.set_text("Routing");
         self.subtitle.set_text(
             "Every channel × every mix. Use a cell’s speaker to mute that send, its slider to set the level.",
@@ -424,7 +429,7 @@ impl MixHeader {
             return;
         };
         self.accent.set_visible(true);
-        self.master.set_visible(true);
+        self.master_slot.set_visible_child_name("master");
         let old = self.mix.replace(mix.id);
         for w in [self.accent.upcast_ref::<gtk::Widget>(), self.scale.upcast_ref()] {
             w.remove_css_class(&mix_class(old));
@@ -441,7 +446,7 @@ impl MixHeader {
             .set_tooltip_text(Some(&format!("{} master volume", mix.name)));
         self.mute
             .set_tooltip_text(Some(&format!("Mute the {}", mix.name)));
-        self.level.set_levels(&[0.0]);
+        self.level.set_levels(&[0.0, 0.0]);
         self.load_config(cfg);
     }
 

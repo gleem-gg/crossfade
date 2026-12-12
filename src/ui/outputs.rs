@@ -6,7 +6,7 @@ use adw::prelude::*;
 use crate::audio::MixId;
 use crate::config::{Config, MidiTarget, MixConfig, MixKind};
 
-use super::{label_factory, meter_pair, mix_class, mix_icon, mute_button, MeterPair};
+use super::{label_factory, bus_meter, mix_class, mix_icon, mute_button, MeterPair};
 
 /// Device choices of the output selectors: (label, sink name; `None` =
 /// system default).
@@ -234,7 +234,7 @@ impl OutputsPanel {
         self.middle_group.add_widget(&middle);
         hbox.append(&middle);
 
-        let level = meter_pair();
+        let level = bus_meter();
         let scale = master_scale(id, &format!("{} master volume", mix.name));
         let mute = mute_button(super::mix_mute_icon(mix), &format!("Mute the {}", mix.name));
         let meters = gtk::Box::new(gtk::Orientation::Vertical, 6);
