@@ -6,8 +6,15 @@ merge.
 
 ## Where things stand
 
-- Branch `feat/windows-vst` sits on top of `feat/multi-mix` (PR #47, the
-  user-defined mixes). Merge or rebase it after #47.
+- #47 (user-defined mixes) is merged, and `main` was merged into this
+  branch afterwards (`4a779cb`). That merge brought in the Linux rack's
+  live edits and latency reports, effects bypass, and per-channel input
+  conditioning, lip-sync delay and meter taps. On Windows:
+  - The shared protocol in `rack.rs` now covers all of it.
+  - The Windows host sends no `caps`, so it takes no live edits and is
+    replaced on any rack change. It sends no latency reports either, so
+    the dialog shows no latency.
+  - Conditioning runs after the plugins, as on Linux.
 - The design, the protocol and the file map are in `vsthost/README.md` and
   in the `vsthost/` and `audio/wasapi/fxhost.rs` entries of `CLAUDE.md`.
   Read those first.
@@ -33,11 +40,15 @@ merge.
     - AGain at 0.25 lowers the channel by 12.0 dB.
     - Disabling the plugin brings back the dry level.
     - No silent gaps in 15 s with two channels' hosts running under load.
+    - After the merge with `main`: −6 dB input gain gives −6.0 dB, with
+      AGain at 0.25 on top −18.1 dB, and bypass brings back −6.0 dB with
+      no host running.
   - See the ticked items in the checklist below.
 - **Not yet checked on Windows:** everything in the UI: the effects
   dialog, the plugin editor window (`editor_win.cpp` compiles but has
-  never been opened), presets and reordering. Also not checked: quit from
-  the tray, and installing over a running app.
+  never been opened), presets and reordering. Also the channel settings'
+  "Bypass Effects" switch and the "Input" meter tap with a plugin running.
+  Also not checked: quit from the tray, and installing over a running app.
 
 ## Setup
 
@@ -144,6 +155,10 @@ Windows by design.
       dry, then the host comes back. Kill it twice within 5 s of
       starting: the dialog shows "keeps crashing" and the channel stays
       dry until the plugin set changes.
+- [ ] Channel settings with a plugin running: "Bypass Effects" stops the
+      host and the channel plays dry; the "Input" meter tap shows the
+      signal before the plugin, the default tap after it and after the
+      input gain.
 - [x] Kill `gleem-crossfade.exe`: no orphaned hosts remain (job
       object).
 - [ ] Quit from the tray, and run the installer over a running app
@@ -161,6 +176,10 @@ Windows by design.
   channel.
 - The engine hands a channel to its host only after the host says
   `ready`. Until then, and while plugins load, the channel plays dry.
+- Input conditioning (mapping, gain, balance, polarity) comes after the
+  plugins, matching Linux, where the VST rack feeds the filter chain that
+  starts with it. The "Input" meter tap reads the block before the
+  plugins.
 - A missed block is silence, not the dry signal: a noise gate or
   suppressor that briefly lets everything through is worse than a
   dropout.
