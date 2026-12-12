@@ -50,6 +50,11 @@ const INVALID_INDEX: u32 = u32::MAX;
 /// on the same card (startup deferral, hotplug hold): a stalled capture must
 /// never cost the user their monitor audio for good.
 const OUTPUT_HOLD: Duration = Duration::from_secs(8);
+/// How long a re-appeared Elgato Wave capture device is left alone before
+/// its channel is wired: a capture stream opened within about a second of
+/// the device enumerating (observed after a firmware restart) gets no
+/// frames, while one opened a few seconds later runs.
+const WAVE_SETTLE: Duration = Duration::from_secs(3);
 
 pub fn channel_sink_name(id: u64) -> String {
     format!("{OWN_PREFIX}Ch{id}")
@@ -117,15 +122,41 @@ fn loopback_args(source: &str, sink: &str, tag: &str, latency_ms: u32) -> String
     )
 }
 
+/// The listed device a configured name refers to: the exact name, else the
+/// name with the ".N" suffix WirePlumber appends when a device re-appears
+/// before its previous node is gone ("…analog-stereo" →
+/// "…analog-stereo.2"). WirePlumber keeps that suffix until it restarts.
+fn resolve_device<'a>(wanted: &str, names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let mut suffixed = None;
+    for name in names {
+        if name == wanted {
+            return Some(name);
+        }
+        let dedup = name
+            .strip_prefix(wanted)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if dedup && suffixed.is_none() {
+            suffixed = Some(name);
+        }
+    }
+    suffixed
+}
+
 /// The card part of an ALSA device name, shared by a card's sinks and
 /// sources: "alsa_output.usb-Elgato_…-00.analog-stereo" and
 /// "alsa_input.usb-Elgato_…-00.mono-fallback" both yield "usb-Elgato_…-00".
 /// Lets same-card checks work before the other side is on the server.
+/// WirePlumber's ".N" dedup suffix (see resolve_device) is not part of it.
 fn device_stem(name: &str) -> Option<&str> {
-    name.strip_prefix("alsa_output.")
-        .or_else(|| name.strip_prefix("alsa_input."))?
-        .rsplit_once('.')
-        .map(|(stem, _)| stem)
+    let rest = name
+        .strip_prefix("alsa_output.")
+        .or_else(|| name.strip_prefix("alsa_input."))?;
+    let rest = match rest.rsplit_once('.') {
+        Some((head, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => rest,
+    };
+    rest.rsplit_once('.').map(|(stem, _)| stem)
 }
 
 /// Addresses one managed loopback, for the fast post-load volume apply.
@@ -210,6 +241,9 @@ struct ChannelRuntime {
     /// Configured capture source that is not on the server yet; the channel
     /// is wired as soon as it appears (USB devices enumerate late at login).
     pending_source: Option<String>,
+    /// When a parked Elgato Wave capture device was first seen again; it is
+    /// wired once it has been listed for WAVE_SETTLE.
+    source_seen: Option<Instant>,
     /// What the channel's sends record from once it is wired (its input, or
     /// the FX chain's output); mixes created later add their send from it.
     wired_source: Option<String>,
@@ -281,6 +315,21 @@ struct Inner {
     refresh_queued: bool,
     /// Last loopback load-request token handed out (see `Loopback::request`).
     last_request: u64,
+}
+
+impl Inner {
+    /// The listed sink a configured device name refers to (see
+    /// resolve_device).
+    fn sink_named(&self, wanted: &str) -> Option<&SinkEntry> {
+        let name = resolve_device(wanted, self.sinks.iter().map(|(_, e)| e.name.as_str()))?;
+        self.sinks.iter().map(|(_, e)| e).find(|e| e.name == name)
+    }
+
+    /// The listed capture device a configured name refers to.
+    fn source_named(&self, wanted: &str) -> Option<&SourceEntry> {
+        let name = resolve_device(wanted, self.sources.iter().map(|s| s.name.as_str()))?;
+        self.sources.iter().find(|s| s.name == name)
+    }
 }
 
 #[derive(Clone)]
@@ -1586,6 +1635,8 @@ impl PulseManager {
 
     /// Reconciliation pass run once a refresh cycle has landed all lists.
     fn finish_refresh(rc: &Rc<RefCell<Inner>>) {
+        Self::drop_orphaned_outputs(rc);
+        Self::park_vanished_sources(rc);
         Self::check_pending_sources(rc);
         Self::match_pending_loopbacks(rc);
         Self::reconcile_apps(rc);
@@ -1613,7 +1664,7 @@ impl PulseManager {
                         // appeared after the output fell back to another
                         // sink.
                         let retarget = device.as_ref().is_some_and(|d| {
-                            *d != rt.out.target && inner.sinks.iter().any(|(_, e)| &e.name == d)
+                            inner.sink_named(d).is_some_and(|e| e.name != rt.out.target)
                         });
                         (rt.out.module.is_none() || retarget).then_some(m.id)
                     })
@@ -1674,8 +1725,8 @@ impl PulseManager {
             return None;
         };
         device
-            .clone()
-            .filter(|d| inner.sinks.iter().any(|(_, e)| &e.name == d))
+            .as_ref()
+            .and_then(|d| inner.sink_named(d).map(|e| e.name.clone()))
             .or_else(|| {
                 inner
                     .default_sink
@@ -1711,6 +1762,10 @@ impl PulseManager {
             let Some(Assignment::Source { name }) = &c.assignment else {
                 return false;
             };
+            // The device as listed (it may carry a ".N" dedup suffix).
+            let name = inner
+                .source_named(name)
+                .map_or(name.as_str(), |s| s.name.as_str());
             if !Self::same_card(inner, sink, name) {
                 return false;
             }
@@ -1719,7 +1774,7 @@ impl PulseManager {
                     && rt.sends.values().chain([&rt.input_loop]).any(|l| {
                         // Attached to the device itself, not merely
                         // created (WirePlumber may have moved it away).
-                        &l.source_target == name
+                        l.source_target == name
                             && l.sink_input.is_some()
                             && l
                                 .source_output
@@ -1728,7 +1783,7 @@ impl PulseManager {
                                     inner
                                         .sources
                                         .iter()
-                                        .any(|s| s.index == e.source && &s.name == name)
+                                        .any(|s| s.index == e.source && s.name == name)
                                 })
                     })
             });
@@ -1757,32 +1812,47 @@ impl PulseManager {
     /// card, tear its loopback down first and let the deferral logic
     /// recreate it once the capture loopbacks run: the Wave's firmware
     /// delivers a silent mic when its playback stream is opened before its
-    /// capture stream.
+    /// capture stream. An Elgato Wave is only wired once it has been listed
+    /// for WAVE_SETTLE.
     fn check_pending_sources(rc: &Rc<RefCell<Inner>>) {
-        let (ready_ids, bounce) = {
+        let (ready_ids, bounce, first_seen, gone) = {
             let inner = rc.borrow();
             if !inner.ready || inner.shutting_down {
                 return;
             }
             let mut ids = Vec::new();
+            let mut first_seen = Vec::new();
+            let mut gone = Vec::new();
             let mut cards = Vec::new();
             for (&id, rt) in &inner.channels {
                 let Some(p) = &rt.pending_source else {
                     continue;
                 };
-                if let Some(s) = inner.sources.iter().find(|s| &s.name == p) {
-                    ids.push(id);
-                    if s.card.is_some() {
-                        cards.push(s.card);
+                let Some(s) = inner.source_named(p) else {
+                    // Vanished again while settling: start over when it
+                    // returns.
+                    if rt.source_seen.is_some() {
+                        gone.push(id);
                     }
+                    continue;
+                };
+                if is_elgato_wave(&s.name, &s.description) {
+                    match rt.source_seen {
+                        None => {
+                            first_seen.push(id);
+                            continue;
+                        }
+                        Some(seen) if seen.elapsed() < WAVE_SETTLE => continue,
+                        Some(_) => {}
+                    }
+                }
+                ids.push(id);
+                if s.card.is_some() {
+                    cards.push(s.card);
                 }
             }
             let on_card = |t: &String| {
-                let tc = inner
-                    .sinks
-                    .iter()
-                    .find(|(_, e)| &e.name == t)
-                    .and_then(|(_, e)| e.card);
+                let tc = inner.sink_named(t).and_then(|e| e.card);
                 tc.is_some() && cards.contains(&tc)
             };
             let bounce: Vec<MixId> = if ids.is_empty() {
@@ -1805,8 +1875,30 @@ impl PulseManager {
                     })
                     .collect()
             };
-            (ids, bounce)
+            (ids, bounce, first_seen, gone)
         };
+        if !first_seen.is_empty() || !gone.is_empty() {
+            let mut inner = rc.borrow_mut();
+            let now = Instant::now();
+            for id in &gone {
+                if let Some(rt) = inner.channels.get_mut(id) {
+                    rt.source_seen = None;
+                }
+            }
+            for id in &first_seen {
+                if let Some(rt) = inner.channels.get_mut(id) {
+                    rt.source_seen = Some(now);
+                }
+            }
+        }
+        if !first_seen.is_empty() {
+            let weak = Rc::downgrade(rc);
+            glib::timeout_add_local_once(WAVE_SETTLE, move || {
+                if let Some(rc) = weak.upgrade() {
+                    Self::schedule_refresh(&rc);
+                }
+            });
+        }
         if ready_ids.is_empty() {
             return;
         }
@@ -1823,9 +1915,19 @@ impl PulseManager {
         if mixes.is_empty() {
             return;
         }
+        rc.borrow_mut().outputs_deferred = true;
+        Self::outputs_defer_timeout(rc);
+        Self::unload_outputs(rc, mixes);
+    }
+
+    /// Unload the device loopbacks of these hardware-output mixes;
+    /// finish_refresh recreates them (through output_held).
+    fn unload_outputs(rc: &Rc<RefCell<Inner>>, mixes: &[MixId]) {
+        if mixes.is_empty() {
+            return;
+        }
         let old: Vec<u32> = {
             let mut inner = rc.borrow_mut();
-            inner.outputs_deferred = true;
             let mut old = Vec::new();
             for mix in mixes {
                 let Some(rt) = inner.mixes.get_mut(mix) else {
@@ -1842,11 +1944,66 @@ impl PulseManager {
             }
             old
         };
-        Self::outputs_defer_timeout(rc);
         if let Some(mut intro) = Self::introspect(rc) {
             for m in old {
                 let _ = intro.unload_module(m, |_| {});
             }
+        }
+    }
+
+    /// Drop the device loopback of every hardware-output mix whose device
+    /// left the server. The loopback outlives an unplug, and WirePlumber
+    /// re-links its playback the instant the device returns — together
+    /// with the channel's capture, which wedges a Wave's firmware.
+    /// Recreating it instead runs through output_held, which waits for
+    /// capture first.
+    fn drop_orphaned_outputs(rc: &Rc<RefCell<Inner>>) {
+        let orphaned: Vec<MixId> = {
+            let inner = rc.borrow();
+            inner
+                .mixes
+                .iter()
+                .filter(|(_, rt)| {
+                    rt.out.module.is_some()
+                        && !rt.out.target.is_empty()
+                        && !inner.sinks.iter().any(|(_, e)| e.name == rt.out.target)
+                })
+                .map(|(&id, _)| id)
+                .collect()
+        };
+        Self::unload_outputs(rc, &orphaned);
+    }
+
+    /// Park `Source` channels whose capture device left the server, so
+    /// check_pending_sources wires them afresh when it returns. Left alone,
+    /// their loopbacks would be re-linked by WirePlumber the instant the
+    /// device re-appears — too early for a Wave's firmware (see
+    /// WAVE_SETTLE) and racing the output mixes' playback.
+    fn park_vanished_sources(rc: &Rc<RefCell<Inner>>) {
+        let ids: Vec<u64> = {
+            let inner = rc.borrow();
+            if !inner.ready || inner.shutting_down {
+                return;
+            }
+            let cfg = inner.config.borrow();
+            cfg.channels
+                .iter()
+                .filter(|c| {
+                    let Some(Assignment::Source { name }) = &c.assignment else {
+                        return false;
+                    };
+                    inner
+                        .channels
+                        .get(&c.id)
+                        .is_some_and(|rt| rt.pending_source.is_none())
+                        && inner.source_named(name).is_none()
+                })
+                .map(|c| c.id)
+                .collect()
+        };
+        for id in ids {
+            // Finds the device absent and parks the channel.
+            Self::rebuild_channel_inner(rc, id);
         }
     }
 
@@ -2206,6 +2363,7 @@ impl PulseManager {
             let generation_id = rt.generation;
             rt.pending_wire = None;
             rt.pending_source = None;
+            rt.source_seen = None;
             rt.wired_source = None;
             rt.cond_map = None;
             rt.meter_input = None;
@@ -2261,9 +2419,9 @@ impl PulseManager {
                 inner.fx.kill_vst(id);
             }
             Some(Assignment::Source { name }) => {
-                let present = rc.borrow().sources.iter().any(|s| s.name == name);
-                if present {
-                    Self::wire_channel_input(rc, id, generation_id, &name);
+                let present = rc.borrow().source_named(&name).map(|s| s.name.clone());
+                if let Some(actual) = present {
+                    Self::wire_channel_input(rc, id, generation_id, &actual);
                 } else {
                     // Not on the server (yet): USB mics can enumerate
                     // seconds after login. Park the channel;
@@ -3003,7 +3161,21 @@ impl PulseManager {
 
 #[cfg(test)]
 mod tests {
-    use super::device_stem;
+    use super::{device_stem, resolve_device};
+
+    #[test]
+    fn resolve_device_accepts_wireplumbers_dedup_suffix() {
+        let out = "alsa_output.usb-Elgato_Systems_Elgato_Wave_XLR_DS30M2A03783-00.analog-stereo";
+        let dup = "alsa_output.usb-Elgato_Systems_Elgato_Wave_XLR_DS30M2A03783-00.analog-stereo.2";
+        assert_eq!(resolve_device(out, [dup]), Some(dup));
+        // The exact name wins over a suffixed one, whatever the order.
+        assert_eq!(resolve_device(out, [dup, out]), Some(out));
+        // Only a pure numeric suffix counts.
+        assert_eq!(resolve_device(out, [format!("{out}-x").as_str()]), None);
+        assert_eq!(resolve_device(out, [format!("{out}.").as_str()]), None);
+        assert_eq!(resolve_device(out, [format!("{out}.monitor").as_str()]), None);
+        assert_eq!(resolve_device(out, ["Crossfade_Monitor"]), None);
+    }
 
     #[test]
     fn device_stem_pairs_a_cards_sinks_and_sources() {
@@ -3020,6 +3192,8 @@ mod tests {
             device_stem("alsa_output.pci-0000_0b_00.4.iec958-stereo"),
             device_stem(mic)
         );
+        // A re-enumerated sink keeps pairing with its card's source.
+        assert_eq!(device_stem(&format!("{out}.2")), device_stem(mic));
         assert_eq!(device_stem("Crossfade_Monitor"), None);
         assert_eq!(device_stem("bluez_output.AA_BB.1"), None);
     }
