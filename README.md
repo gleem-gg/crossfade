@@ -8,9 +8,9 @@ streaming tools.
 
 ![Gleem Crossfade](img.png)
 
-## The dual-mix concept
+## Mixes
 
-Every input channel has **two independent faders**:
+Every input channel has **one fader per mix**. Two mixes are always there:
 
 - **Monitor Mix** — what *you* hear. Routed to a hardware output of your
   choice (headphones, speakers).
@@ -21,7 +21,7 @@ Every input channel has **two independent faders**:
 This lets you, for example, listen to music loudly while streaming it
 quietly, or hear a voice chat that never reaches your stream at all.
 
-Need more than two? **Add Mix…** in the main menu creates further mixes (up
+Need more? **Add Mix…** in the main menu creates further mixes (up
 to eight in total), each either another virtual microphone or another
 hardware output. A **VOD Mix** microphone, for example, gives OBS a second
 track: assign *Crossfade Stream Mix* to your live track and *Crossfade VOD
@@ -32,11 +32,15 @@ friends hear your game without hearing themselves (*Echo protection* mutes
 the Discord channel in it for you), and a hardware-output mix can feed a
 second pair of headphones.
 
-The header switches between two views. **Simple** shows one fader per mix
-for up to three mixes, as before. **Advanced** lists every mix beside the
+The header switches between two views. **Simple** (above) shows one fader
+per mix for up to three mixes. **Advanced** lists every mix beside the
 mixer: pick one to give each channel a large fader for it (the other mixes'
 levels stay visible underneath), or switch to the **Matrix** to see and set
 every channel's level in every mix at once.
+
+![The Advanced view, focused on the Stream Mix](img-advanced.png)
+
+![The matrix: every channel's level in every mix](img-matrix.png)
 
 ## Features
 
@@ -63,6 +67,14 @@ every channel's level in every mix at once.
   Crossfade's own UI. Effects are applied before the monitor/stream split,
   so both mixes hear the processed signal.
 - **Per-channel, per-mix volume and mute**, with optional fader linking.
+- **Channel settings** (the gear button on each strip): input gain,
+  balance, mono/stereo mapping (e.g. a mic on the left input only), phase
+  invert, where the level meter taps the signal (input, after effects or
+  after the monitor fader), and a **lip-sync delay** that holds a
+  microphone back until it matches your webcam on stream.
+- **Latency control**: set the latency of every virtual connection in
+  *Preferences*, or switch on *Low-Latency Monitoring* to hear your own
+  voice with as little delay as your hardware allows.
 - **Channel colors**: mark each input with a color (Microphone green,
   Browser rose, …) via the color bar above the input selector — and
   right-click it to bind a pad on an RGB pad controller that lights up in
@@ -82,7 +94,13 @@ every channel's level in every mix at once.
   or desktop widgets — no plugins required.
 - **Self-healing routing**: Crossfade re-applies volumes and re-attaches
   streams if the session manager moves them, and cleans up stale devices
-  from crashed sessions on startup.
+  from crashed sessions on startup. A channel whose microphone is unplugged
+  stays silent instead of falling back to another microphone, and picks
+  its device up again when it returns.
+- **Elgato Wave care**: Wave devices are wired capture-first, which keeps
+  their firmware from wedging on hotplug, and a Wave that stalls anyway
+  (silent microphone, frozen clock) is detected and restarted without
+  replugging — automatically, or after asking, as set in the main menu.
 - **Background operation**: closing the window keeps the virtual devices
   running; enable *Start at Login* in the main menu and Crossfade launches
   hidden on login, so your audio setup is always ready.
