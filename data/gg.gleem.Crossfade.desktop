@@ -2,7 +2,7 @@
 Type=Application
 Name=Gleem Crossfade
 GenericName=Audio Mixer
-Comment=Dual-mix virtual audio mixer for streaming
+Comment=Multi-mix virtual audio mixer for streaming
 Exec=gleem-crossfade
 Icon=gg.gleem.Crossfade
 Terminal=false

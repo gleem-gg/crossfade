@@ -1,7 +1,7 @@
 Name:           gleem-crossfade
-Version:        0.10.0
+Version:        0.11.0
 Release:        1%{?dist}
-Summary:        Dual-mix virtual audio mixer for PipeWire
+Summary:        Multi-mix virtual audio mixer for PipeWire
 License:        Apache-2.0
 URL:            https://gleem.gg/crossfade
 Source0:        https://github.com/gleem-gg/crossfade/archive/v%{version}/%{name}-%{version}.tar.gz
@@ -32,13 +32,14 @@ Obsoletes:      openwave < 0.8.0
 Provides:       openwave = %{version}-%{release}
 
 %description
-Gleem Crossfade is a dual-mix virtual audio mixer for Linux. Every input
-channel has two independent faders: a Monitor Mix (what you hear) and a
-Stream Mix, exposed as a virtual microphone "Crossfade Stream Mix" for
-OBS, Discord, or any other application. Channels can capture microphones,
-application playback streams, or act as virtual output devices, with
-optional per-channel LV2 and VST2/VST3 effect chains, MIDI controller
-support with MIDI learn, and a D-Bus control API for scripting.
+Gleem Crossfade is a multi-mix virtual audio mixer for Linux. Every input
+channel has one fader per mix: a Monitor Mix (what you hear), a Stream
+Mix, exposed as a virtual microphone "Crossfade Stream Mix" for OBS,
+Discord, or any other application, and up to six more mixes of your own,
+each a virtual microphone or a hardware output. Channels can capture
+microphones, application playback streams, or act as virtual output
+devices, with optional per-channel LV2 and VST2/VST3 effect chains, MIDI
+controller support with MIDI learn, and a D-Bus control API for scripting.
 
 %prep
 %autosetup
@@ -76,6 +77,23 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/gg.gleem.Crossfade.de
 %{_datadir}/icons/hicolor/scalable/apps/gg.gleem.Crossfade.svg
 
 %changelog
+* Sat Dec 12 2026 René Preuß <hello@ghostzero.de> - 0.11.0-1
+- Any number of mixes (up to eight), each a virtual microphone or a
+  hardware output, with a Simple and an Advanced (focus and matrix) view
+- Channel settings: input gain, mono/stereo mapping, balance, phase
+  invert, meter tap and a lip-sync delay for webcam audio
+- Configurable loopback latency and a low-latency monitoring mode
+- VST racks are edited live without restarting their host, host restarts
+  are reliable, multi-plugin VST3 bundles load the right plugin and plugin
+  state is saved atomically
+- Capture channels stay on their device when it disconnects; Elgato Wave
+  devices open their capture side first on hotplug, and a stuck Wave is
+  detected and restarted without replugging
+- D-Bus API: GetLevels, ListMixes and faster StateChanged signals for
+  Stream Deck clients
+- Windows preview: VST3 plugins, up to six virtual microphones, driver
+  updates keep the audio endpoint IDs
+
 * Wed Nov 11 2026 René Preuß <hello@ghostzero.de> - 0.10.0-1
 - The setup assistant checks the routing of every Elgato Wave interface
   (Wave:1, Wave:3, Wave Neo), not only the Wave XLR

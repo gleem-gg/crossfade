@@ -1,8 +1,8 @@
 [package]
 name = "gleem-crossfade"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
-description = "Dual-mix virtual audio mixer for streaming"
+description = "Multi-mix virtual audio mixer for streaming"
 license = "Apache-2.0"
 repository = "https://github.com/gleem-gg/crossfade"
 

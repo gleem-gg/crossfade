@@ -35,7 +35,7 @@ pub fn set_autostart(enable: bool) -> std::io::Result<()> {
             "[Desktop Entry]\n\
              Type=Application\n\
              Name=Gleem Crossfade\n\
-             Comment=Dual-mix virtual audio mixer for streaming\n\
+             Comment=Multi-mix virtual audio mixer for streaming\n\
              Exec={exe} --hidden\n\
              Icon={}\n\
              Terminal=false\n\

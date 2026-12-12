@@ -5,23 +5,27 @@
   <project_license>Apache-2.0</project_license>
 
   <name>Gleem Crossfade</name>
-  <summary>Dual-mix audio mixer for streaming</summary>
+  <summary>Multi-mix audio mixer for streaming</summary>
   <developer id="gg.gleem">
     <name>Anikeen</name>
   </developer>
 
   <description>
     <p>
-      Crossfade is a virtual audio mixer for PipeWire that gives every input channel two
-      independent faders: a Monitor Mix for what you hear, and a Stream Mix for what your
-      audience hears. The Stream Mix appears as a virtual microphone, “Crossfade Stream Mix”,
-      that you select in OBS, Discord or any other application. No special hardware required.
+      Crossfade is a virtual audio mixer for PipeWire that gives every input channel one
+      fader per mix: a Monitor Mix for what you hear, a Stream Mix for what your audience
+      hears, and as many more as you need. The Stream Mix appears as a virtual microphone,
+      “Crossfade Stream Mix”, that you select in OBS, Discord or any other application.
+      No special hardware required.
     </p>
     <ul>
       <li>Up to eight input channels, fed from microphones and other capture devices, from groups of running applications, or from virtual output devices</li>
       <li>An “Other Apps” channel that catches every application no other channel claims</li>
-      <li>An optional VOD Mix with its own virtual microphone, to keep music out of your recordings while it still plays live</li>
+      <li>Up to eight mixes, each a virtual microphone or a hardware output: a VOD Mix that keeps music out of your recordings, a Discord Mix with echo protection, a second pair of headphones</li>
+      <li>A Simple view with one fader per mix, and an Advanced view that focuses on one mix or shows every level at once in a matrix</li>
       <li>Per-channel and master volume and mute for every mix, fader linking, and live stereo level meters</li>
+      <li>Per-channel input gain, balance, mono/stereo mapping, phase invert and a lip-sync delay</li>
+      <li>VST2, VST3 and LV2 effects on any channel</li>
       <li>MIDI controller support with MIDI learn, binding profiles, fader pickup and LED feedback</li>
       <li>A D-Bus control API for scripts, hotkeys and stream-deck tools</li>
       <li>Self-healing routing that puts streams back when the session manager moves them</li>
@@ -42,8 +46,16 @@
 
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/gleem-gg/crossfade/v0.10.0/img.png</image>
-      <caption>The mixer with Monitor and Stream faders per channel</caption>
+      <image>https://raw.githubusercontent.com/gleem-gg/crossfade/v0.11.0/img.png</image>
+      <caption>The Simple view: one fader per mix on every channel</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/gleem-gg/crossfade/v0.11.0/img-advanced.png</image>
+      <caption>The Advanced view, focused on one mix</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/gleem-gg/crossfade/v0.11.0/img-matrix.png</image>
+      <caption>The matrix: every channel’s level in every mix</caption>
     </screenshot>
   </screenshots>
 
@@ -55,6 +67,20 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.11.0" date="2026-12-12">
+      <url type="details">https://github.com/gleem-gg/crossfade/releases/tag/v0.11.0</url>
+      <description>
+        <ul>
+          <li>Any number of mixes, up to eight, each a virtual microphone or a hardware output</li>
+          <li>Advanced view with a mix list, big faders for the focused mix, and a channels × mixes matrix</li>
+          <li>Channel settings for input gain, balance, mono/stereo mapping, phase invert and a lip-sync delay</li>
+          <li>Configurable loopback latency and a low-latency monitoring mode</li>
+          <li>VST effect racks change live and recover reliably from crashing plugins</li>
+          <li>Elgato Wave devices recover from hotplug and firmware stalls without replugging</li>
+          <li>VST3 plugins on Windows</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.10.0" date="2026-11-11">
       <url type="details">https://github.com/gleem-gg/crossfade/releases/tag/v0.10.0</url>
       <description>
