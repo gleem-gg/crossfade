@@ -51,6 +51,10 @@ pub struct Matrix {
     masters: RefCell<HashMap<MixId, MasterCell>>,
     meters: RefCell<HashMap<u64, Meter>>,
     links: RefCell<HashMap<u64, gtk::ToggleButton>>,
+    /// Labels naming each channel's input and each mix's device, which
+    /// change when devices appear (see `update_labels`).
+    inputs: RefCell<HashMap<u64, (gtk::Label, gtk::Label)>>,
+    places: RefCell<HashMap<MixId, gtk::Label>>,
     add_channel: gtk::MenuButton,
     guard: Rc<Cell<bool>>,
     pub hooks: Rc<RefCell<MatrixHooks>>,
@@ -108,6 +112,8 @@ impl Matrix {
             masters: RefCell::new(HashMap::new()),
             meters: RefCell::new(HashMap::new()),
             links: RefCell::new(HashMap::new()),
+            inputs: RefCell::new(HashMap::new()),
+            places: RefCell::new(HashMap::new()),
             add_channel,
             guard: Rc::new(Cell::new(false)),
             hooks: Rc::default(),
@@ -134,6 +140,8 @@ impl Matrix {
         self.masters.borrow_mut().clear();
         self.meters.borrow_mut().clear();
         self.links.borrow_mut().clear();
+        self.inputs.borrow_mut().clear();
+        self.places.borrow_mut().clear();
         self.add_channel.set_visible(can_add_channel);
 
         let corner = gtk::Label::builder()
@@ -184,6 +192,7 @@ impl Matrix {
                 .build();
             place.add_css_class("caption");
             place.add_css_class("dim-label");
+            self.places.borrow_mut().insert(mix.id, place.clone());
             let content = gtk::Box::new(gtk::Orientation::Vertical, 2);
             content.append(&top);
             content.append(&kind);
@@ -251,6 +260,7 @@ impl Matrix {
                 .build();
             input.add_css_class("caption");
             input.add_css_class("dim-label");
+            self.inputs.borrow_mut().insert(ch.id, (name.clone(), input.clone()));
             let meter = meter_bar();
             let text = gtk::Box::new(gtk::Orientation::Vertical, 3);
             text.set_hexpand(true);
@@ -431,6 +441,28 @@ impl Matrix {
             label,
             mute,
             scale,
+        }
+    }
+
+    /// Refresh channel, input and device names (renames; devices appeared
+    /// or vanished)
+    /// without rebuilding the grid under a slider being dragged.
+    pub fn update_labels(
+        &self,
+        cfg: &Config,
+        where_: MixWhere,
+        describe: &dyn Fn(&ChannelConfig) -> String,
+    ) {
+        for (id, (name, input)) in self.inputs.borrow().iter() {
+            if let Some(ch) = cfg.channel(*id) {
+                name.set_text(&ch.name);
+                input.set_text(&describe(ch));
+            }
+        }
+        for (mix, label) in self.places.borrow().iter() {
+            if let Some(m) = cfg.mix(*mix) {
+                label.set_text(&where_(m));
+            }
         }
     }
 

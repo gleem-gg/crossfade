@@ -72,6 +72,8 @@ pub struct MixList {
     rows: RefCell<Vec<MixRow>>,
     add_button: gtk::Button,
     guard: Rc<Cell<bool>>,
+    /// The mix whose row is selected (the focused mix).
+    current: Rc<Cell<Option<MixId>>>,
     /// Called with the mix the user selected.
     pub on_focus: FocusSlot,
 }
@@ -132,24 +134,43 @@ impl MixList {
             rows: RefCell::new(Vec::new()),
             add_button,
             guard,
+            current: Rc::default(),
             on_focus,
         };
+        // Selecting another row (click or arrow keys) focuses its mix. The
+        // list re-selects the selected row whenever it gains keyboard focus
+        // (e.g. when the window opens); that must not count as picking the
+        // mix, so re-selections are ignored, and clicks on the focused mix
+        // (which leave Matrix mode for its faders) come through activation.
         {
             let guard = me.guard.clone();
+            let current = me.current.clone();
             let on_focus = me.on_focus.clone();
             me.list.connect_row_selected(move |_, row| {
                 if guard.get() {
                     return;
                 }
-                let Some(row) = row else {
+                let Some(mix) = row.and_then(row_mix) else {
                     return;
                 };
-                let Ok(id) = row.widget_name().parse::<u32>() else {
+                if current.replace(Some(mix)) == Some(mix) {
+                    return;
+                }
+                let hook = on_focus.borrow().clone();
+                if let Some(hook) = hook {
+                    hook(mix);
+                }
+            });
+        }
+        {
+            let on_focus = me.on_focus.clone();
+            me.list.connect_row_activated(move |_, row| {
+                let Some(mix) = row_mix(row) else {
                     return;
                 };
                 let hook = on_focus.borrow().clone();
                 if let Some(hook) = hook {
-                    hook(MixId(id));
+                    hook(mix);
                 }
             });
         }
@@ -229,6 +250,7 @@ impl MixList {
     }
 
     pub fn select(&self, mix: MixId) {
+        self.current.set(Some(mix));
         self.guard.set(true);
         if let Some(r) = self.rows.borrow().iter().find(|r| r.mix == mix) {
             self.list.select_row(Some(&r.row));
@@ -242,6 +264,11 @@ impl MixList {
                 .set_value(values.iter().copied().fold(0.0, f64::max));
         }
     }
+}
+
+/// The mix a list row stands for (its widget name is the mix id).
+fn row_mix(row: &gtk::ListBoxRow) -> Option<MixId> {
+    row.widget_name().parse::<u32>().ok().map(MixId)
 }
 
 /// Callbacks of the header card's master controls.

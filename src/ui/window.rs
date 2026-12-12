@@ -1236,8 +1236,11 @@ fn update_sidebar(app: &Rc<App>) {
             format!("“{}” microphone", app.manager.mix_device_label(mix.id))
         }
     };
-    app.sidebar
-        .update(&cfg, &where_, &move |ch| describe_channel(&manager, ch));
+    let describe = move |ch: &ChannelConfig| describe_channel(&manager, ch);
+    app.sidebar.update(&cfg, &where_, &describe);
+    // The matrix names channels, inputs and devices too (names change on
+    // rename, devices when they appear).
+    app.matrix.update_labels(&cfg, &|m| mix_where(app, m), &describe);
 }
 
 /// Device names changed: refresh every subtitle that shows them.
@@ -1362,8 +1365,11 @@ fn set_focus(app: &Rc<App>, mix: MixId) {
         if cfg.mix(mix).is_none() {
             return;
         }
-        cfg.ui.focus_mix = mix;
         // Picking a mix means looking at its faders.
+        if cfg.ui.focus_mix == mix && !cfg.ui.matrix {
+            return;
+        }
+        cfg.ui.focus_mix = mix;
         cfg.ui.matrix = false;
     }
     apply_view(app);
