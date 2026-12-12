@@ -124,7 +124,10 @@ impl MixList {
         hint.add_css_class("dim-label");
         let info = gtk::Image::from_icon_name("help-about-symbolic");
         info.add_css_class("dim-label");
+        // Sized and nudged to sit centered on the hint's first line.
+        info.set_pixel_size(14);
         info.set_valign(gtk::Align::Start);
+        info.set_margin_top(3);
         let footer = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         footer.add_css_class("mix-hint");
         footer.append(&info);
