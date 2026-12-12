@@ -17,12 +17,27 @@ merge.
     state save/restore, killed host).
   - The Windows Rust code type-checks and passes clippy from Linux
     (`x86_64-pc-windows-gnu`, nothing linked or run).
-- **Never compiled:** `vsthost/src/editor_win.cpp`, the `_WIN32` halves of
-  `transport.cpp` and `main.cpp`, `vsthost.vcxproj` and `build.ps1`.
-  Expect a round of compile fixes.
-- **Never run:** anything on Windows. The engine's FX stage (`engine.rs`
-  `process`), `fxhost.rs` (shared memory, events, job object, process
-  handling) and Windows discovery in `vst.rs`.
+- On Windows (VS 2022 Build Tools, Windows SDK 10.0.26100), verified
+  without the UI. The test account ran everything elevated, which blocks
+  UI automation.
+  - The host, the app and the installer build. The host needed two fixes:
+    `_CRT_SECURE_NO_WARNINGS` (for `_wfopen`) and the SDK's
+    `commoniids.cpp` (the editor's `IPlugFrame` and
+    `IPlugViewContentScaleSupport` IIDs).
+  - `test_host.cpp` ported to Win32 (`CreateProcess`, pipes) passes
+    against the SDK's AGain sample: loading, block sizes, a 10 µs median
+    round trip, parameters, bypass, state save/restore, config values over
+    the state and a killed host.
+  - In the app, measured by playing a tone into "Crossfade: System" and
+    recording the Stream Mix mic:
+    - AGain at 0.25 lowers the channel by 12.0 dB.
+    - Disabling the plugin brings back the dry level.
+    - No silent gaps in 15 s with two channels' hosts running under load.
+  - See the ticked items in the checklist below.
+- **Not yet checked on Windows:** everything in the UI: the effects
+  dialog, the plugin editor window (`editor_win.cpp` compiles but has
+  never been opened), presets and reordering. Also not checked: quit from
+  the tray, and installing over a running app.
 
 ## Setup
 
@@ -47,13 +62,15 @@ effects.
 
 ## Where to look when something goes wrong
 
-The app's `glib::user_*_dir()` resolve to `%LOCALAPPDATA%` on Windows.
+On Windows, glib's `user_config_dir()` and `user_data_dir()` resolve to
+`%LOCALAPPDATA%`. `user_cache_dir()` and `user_runtime_dir()` resolve to
+the Internet cache folder, `%LOCALAPPDATA%\Microsoft\Windows\INetCache`.
 
 | What | Where |
 |---|---|
-| Host stderr, per channel | `%LOCALAPPDATA%\gleem-crossfade-vst-ch<id>.log` |
+| Host stderr, per channel | `%LOCALAPPDATA%\Microsoft\Windows\INetCache\gleem-crossfade-vst-ch<id>.log` |
 | Saved plugin state | `%LOCALAPPDATA%\gleem-crossfade\vst-state\ch<id>\p<plugin>.vst3state` |
-| Discovery cache | `%LOCALAPPDATA%\gleem-crossfade\vst-scan-v2.json` (delete it to re-probe) |
+| Discovery cache | `%LOCALAPPDATA%\Microsoft\Windows\INetCache\gleem-crossfade\vst-scan-v2.json` (delete it to re-probe) |
 | Config | `%LOCALAPPDATA%\gleem-crossfade\config.json` (`vst_plugins` per channel) |
 | App messages | the console of a debug build (`gleem-crossfade: …` lines) |
 
@@ -62,9 +79,19 @@ You can also run the host by hand:
 - `crossfade-vsthost.exe --probe "C:\Program Files\Common Files\VST3\X.vst3"`
   prints one JSON line per effect.
 - `gleem-crossfade.exe --list-vst` prints what the picker will offer.
+  The debug build prints it. The release build is a GUI-subsystem exe
+  with no console, so it prints nothing.
 - `--shm` mode needs the engine's mapping. To test it without the app,
   port `vsthost/test/test_host.cpp` to Windows: swap fork/pipes for
   `CreateProcess`; `Transport::create` already has a Windows version.
+  A straight port passed; the plugin and parameter names need to be
+  arguments (AGain: `"AGain VST3"`, `"ADelay"`, parameter `"Gain"`).
+- No VST3 effect at hand? Build the SDK's samples:
+  `git clone --recurse-submodules --branch v3.8.1_build_84
+  https://github.com/steinbergmedia/vst3sdk`, configure with CMake
+  (`-DSMTG_CREATE_PLUGIN_LINK=OFF`), build the `again` and `adelay`
+  targets and point `%VST3_PATH%` at `build\VST3\Release`. AGain has a
+  VSTGUI editor.
 
 ## Compile issues to expect
 
@@ -86,7 +113,7 @@ Use any free VST3 effect, for example TDR Nova or Valhalla Supermassive.
 VST2-only plugins (ReaPlugs, the RNNoise `.dll`) are not listed on
 Windows by design.
 
-- [ ] `vsthost\build.ps1` and `cargo clippy -- -D warnings` are clean.
+- [x] `vsthost\build.ps1` and `cargo clippy -- -D warnings` are clean.
 - [ ] Discovery: the picker (and `--list-vst`) lists the installed VST3
       effects, not instruments. A second scan comes from the cache.
 - [ ] Add a plugin to a mic or app channel:
@@ -117,7 +144,7 @@ Windows by design.
       dry, then the host comes back. Kill it twice within 5 s of
       starting: the dialog shows "keeps crashing" and the channel stays
       dry until the plugin set changes.
-- [ ] Kill `gleem-crossfade.exe`: no orphaned hosts remain (job
+- [x] Kill `gleem-crossfade.exe`: no orphaned hosts remain (job
       object).
 - [ ] Quit from the tray, and run the installer over a running app
       (`--quit`): the hosts exit and state is saved.
@@ -125,7 +152,7 @@ Windows by design.
       `bin\crossfade-vsthost.exe` and `THIRD-PARTY-NOTICES.txt` are
       installed, and the installed app finds the host without
       `CROSSFADE_VSTHOST`.
-- [ ] Two channels with plugins at once: the hosts run in parallel and
+- [x] Two channels with plugins at once: the hosts run in parallel and
       there are no misses.
 
 ## Design decisions to keep (or consciously change)
