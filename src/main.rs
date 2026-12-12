@@ -104,7 +104,12 @@ fn main() -> glib::ExitCode {
         }
     });
     app.set_accels_for_action("app.quit", &["<primary>q"]);
-    app.run()
+    let code = app.run();
+    // Effect helpers that did not finish their graceful shutdown in time
+    // must not outlive the app.
+    #[cfg(target_os = "linux")]
+    fx::kill_survivors();
+    code
 }
 
 /// `--quit`: ask the primary instance to run `app.quit` (save, unload the
@@ -172,7 +177,7 @@ fn handle_effect_options(options: &glib::VariantDict) -> Option<glib::ExitCode> 
         let entries = vst::scan();
         for e in &entries {
             println!(
-                "{} [{}] {}{}",
+                "{} [{}] {}{}{}",
                 e.name,
                 e.format.as_str(),
                 e.path,
@@ -180,10 +185,19 @@ fn handle_effect_options(options: &glib::VariantDict) -> Option<glib::ExitCode> 
                     String::new()
                 } else {
                     format!(" ({})", e.label)
+                },
+                if e.loadable() {
+                    ""
+                } else {
+                    " — not loadable by this Carla version"
                 }
             );
         }
-        eprintln!("{} usable plugins", entries.len());
+        let unloadable = entries.iter().filter(|e| !e.loadable()).count();
+        eprintln!(
+            "{} usable plugins, {unloadable} of them not loadable by this Carla version",
+            entries.len()
+        );
         return Some(glib::ExitCode::SUCCESS);
     }
     None
