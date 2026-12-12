@@ -190,6 +190,9 @@ struct ChannelRuntime {
     /// Null sink in front of the Carla rack (JACK clients are not valid
     /// loopback targets, so the rack taps this sink's monitor via pw-link).
     vstin_module: Option<u32>,
+    /// The channel is wired through its running VST host (input loopback
+    /// into the VSTIn sink, pw-links started).
+    vst_wired: bool,
     pending_wire: Option<PendingWire>,
     /// Configured capture source that is not on the server yet; the channel
     /// is wired as soon as it appears (USB devices enumerate late at login).
@@ -280,6 +283,9 @@ impl PulseManager {
             config,
             ..Inner::default()
         };
+        // VST hosts a crashed earlier session left hanging would keep
+        // running (and holding their plugins) forever.
+        fx::reap_orphans();
         let rc = Rc::new(RefCell::new(inner));
         let weak = Rc::downgrade(&rc);
         rc.borrow_mut().fx.set_event_handler(move |ev| {
@@ -296,6 +302,17 @@ impl PulseManager {
                     // (chain gone → direct, VST host gone → chain only).
                     Self::rebuild_channel_inner(&rc, id);
                     Self::emit(&rc, AudioEvent::DevicesChanged);
+                    // The rack rows changed too (restarting, or given up
+                    // after repeated crashes): refresh an open effects
+                    // dialog.
+                    Self::emit(&rc, AudioEvent::VstChanged(id));
+                }
+                FxEvent::VstHostExited(id) => {
+                    // A replaced host is gone (its plugin state saved):
+                    // start its successor.
+                    if !rc.borrow().shutting_down {
+                        rc.borrow_mut().fx.launch_pending_vst(id);
+                    }
                 }
                 FxEvent::VstReply(id, line) => {
                     let outcome = rc.borrow_mut().fx.handle_vst_reply(id, &line);
@@ -338,7 +355,7 @@ impl PulseManager {
             inner.owned_modules.clear();
             inner.channels.clear();
             inner.mixes.clear();
-            inner.fx.shutdown_all();
+            let _ = inner.fx.shutdown_all();
             inner.outputs_deferred = false;
             for (_, s) in inner.peaks.drain() {
                 Self::drop_peak(&s);
@@ -385,6 +402,45 @@ impl PulseManager {
     /// If the channel no longer exists in the config, this just tears it down.
     pub fn rebuild_channel(&self, id: u64) {
         Self::rebuild_channel_inner(&self.inner, id);
+    }
+
+    /// Apply a change to a channel's effects. VST rack edits (add, remove,
+    /// reorder, enable) go to the running host live when the rest of the
+    /// channel's wiring stays as it is, so audio keeps flowing and the
+    /// other plugins are not reloaded; anything else rebuilds the channel.
+    pub fn apply_channel_effects(&self, id: u64) {
+        if !self.try_live_rack_edit(id) {
+            Self::rebuild_channel_inner(&self.inner, id);
+        }
+    }
+
+    fn try_live_rack_edit(&self, id: u64) -> bool {
+        // The catalog is only needed to compare the LV2 chain; never wait
+        // for the warm-up scan here.
+        if lv2::scan_pending() {
+            return false;
+        }
+        let mut inner = self.inner.borrow_mut();
+        let Some(cfg) = inner.config.borrow().channel(id).cloned() else {
+            return false;
+        };
+        let wired = inner
+            .channels
+            .get(&id)
+            .is_some_and(|rt| rt.vst_wired && rt.pending_wire.is_none());
+        if !wired || cfg.enabled_vsts().is_empty() || !inner.fx.vst_editable(id) {
+            return false;
+        }
+        let catalog = if cfg.effects.is_empty() {
+            None
+        } else {
+            lv2::catalog()
+        };
+        let conf = fx::chain_conf(id, &cfg, catalog.as_deref());
+        if !inner.fx.chain_is(id, conf.as_deref()) {
+            return false;
+        }
+        inner.fx.ensure_vst_host(id, &cfg)
     }
 
     pub fn apply_channel_mix(&self, id: u64, mix: MixId) {
@@ -475,36 +531,39 @@ impl PulseManager {
     /// Unload everything we created on the server, then call `done`.
     pub fn shutdown(&self, done: Box<dyn Fn() + 'static>) {
         let rc = &self.inner;
-        let mods: Vec<u32> = {
+        let (mods, helpers) = {
             let mut inner = rc.borrow_mut();
             inner.shutting_down = true;
             inner.ready = false;
-            inner.fx.shutdown_all();
+            let helpers = inner.fx.shutdown_all();
             for (_, s) in inner.peaks.drain() {
                 Self::drop_peak(&s);
             }
-            inner.owned_modules.drain().collect()
+            (inner.owned_modules.drain().collect::<Vec<u32>>(), helpers)
         };
-        let Some(mut intro) = Self::introspect(rc) else {
-            done();
-            return;
+        // Done once the modules are unloaded and every effect helper has
+        // exited (they save plugin state on the way out; stragglers are
+        // killed after a grace period).
+        let intro = if mods.is_empty() {
+            None
+        } else {
+            Self::introspect(rc)
         };
-        if mods.is_empty() {
-            done();
-            return;
+        let pending = 1 + if intro.is_some() { mods.len() } else { 0 };
+        let remaining = Rc::new(Cell::new(pending));
+        let finish: Rc<dyn Fn()> = Rc::new(move || {
+            remaining.set(remaining.get().saturating_sub(1));
+            if remaining.get() == 0 {
+                done();
+            }
+        });
+        if let Some(mut intro) = intro {
+            for m in mods {
+                let finish = finish.clone();
+                let _ = intro.unload_module(m, move |_| finish());
+            }
         }
-        let remaining = Rc::new(Cell::new(mods.len()));
-        let done: Rc<dyn Fn()> = Rc::from(done);
-        for m in mods {
-            let remaining = remaining.clone();
-            let done = done.clone();
-            let _ = intro.unload_module(m, move |_| {
-                remaining.set(remaining.get().saturating_sub(1));
-                if remaining.get() == 0 {
-                    done();
-                }
-            });
-        }
+        fx::when_exited(helpers, move || finish());
     }
 
     // ---- Getters for the UI --------------------------------------------------
@@ -2056,6 +2115,7 @@ impl PulseManager {
             rt.cond_map = None;
             rt.meter_input = None;
             rt.meter_post = None;
+            rt.vst_wired = false;
             let mut to_unload: Vec<u32> = rt.sends.values().filter_map(|l| l.module).collect();
             rt.sends.clear();
             if let Some(m) = rt.input_loop.module.take() {
@@ -2359,6 +2419,7 @@ impl PulseManager {
                     continue;
                 }
                 rt.pending_wire = None;
+                rt.vst_wired = r.use_vst;
             }
             if r.direct {
                 if let Some(rt) = rc.borrow_mut().channels.get_mut(&r.id) {

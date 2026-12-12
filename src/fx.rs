@@ -16,21 +16,28 @@
 //!   with python3) hosting VST2/VST3 plugins through Carla's engine
 //!   library — no Carla UI anywhere; Crossfade's own dialog edits the
 //!   parameters over a JSON-lines pipe. The helper registers as a JACK
-//!   client named `Crossfade_Ch<id>_VST` and is wired in front of the chain
-//!   sink with `pw-link` against a dedicated null sink's monitor, because
-//!   JACK clients are invisible to the PulseAudio API. Structural changes
-//!   (add/remove/reorder/enable) respawn the helper with the new plugin
-//!   set; parameter changes are sent live.
+//!   client named `Crossfade_Ch<id>_VST_<app pid>_<n>` (unique per spawn, so
+//!   a replacement can never be confused with a predecessor that is still
+//!   shutting down) and is wired in front of the chain sink with `pw-link`
+//!   against a dedicated null sink's monitor, because JACK clients are
+//!   invisible to the PulseAudio API. Rack edits (add/remove/reorder/enable)
+//!   and parameter changes are applied to the running helper live; it is
+//!   only respawned after a crash.
+//!
+//! Stopping a helper sends SIGTERM to its process group, gives it
+//! `EXIT_GRACE` to save plugin state and close the engine, then SIGKILLs the
+//! group. A replacement VST host is only launched once its predecessor is
+//! gone, so it loads the state the old one saved on its way out.
 
-use std::cell::Cell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::os::fd::IntoRawFd;
 use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gtk::{gio, glib};
 
@@ -51,8 +58,34 @@ pub fn vstin_sink_name(id: u64) -> String {
     format!("Crossfade_Ch{id}_VSTIn")
 }
 
-pub fn vst_node_name(id: u64) -> String {
-    format!("Crossfade_Ch{id}_VST")
+/// JACK client name of one spawn of a channel's VST host. Unique per spawn
+/// (and per app instance), so `pw-link` can never resolve it to a previous
+/// host of the same channel that has not exited yet.
+pub fn vst_node_name(id: u64, seq: u64) -> String {
+    format!("Crossfade_Ch{id}_VST_{}_{seq}", std::process::id())
+}
+
+/// How long a helper may take to exit after SIGTERM (saving plugin state,
+/// closing the engine) before its process group is SIGKILLed.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+thread_local! {
+    /// Process groups of all helpers that have not been seen exiting, for
+    /// the last-resort cleanup in `kill_survivors`.
+    static LIVE: RefCell<HashSet<i32>> = RefCell::new(HashSet::new());
+}
+
+/// SIGKILL every helper still running. Called once the main loop has
+/// finished (it can no longer reap or time anything), so no helper outlives
+/// the app even when the graceful shutdown ran out of time.
+pub fn kill_survivors() {
+    LIVE.with(|live| {
+        for pid in live.borrow_mut().drain() {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    });
 }
 
 /// Node labels inside the filter graph for one effect ("fx<id>", or one per
@@ -72,6 +105,9 @@ pub enum FxEvent {
     /// The VST host helper for a channel exited (crash) or never became
     /// linkable.
     VstHostDied(u64),
+    /// A VST host that was asked to exit is gone; a replacement waiting
+    /// for it can launch now (`FxManager::launch_pending_vst`).
+    VstHostExited(u64),
     /// A protocol line arrived from a channel's VST host helper; route it
     /// back into `FxManager::handle_vst_reply`.
     VstReply(u64, String),
@@ -89,11 +125,33 @@ pub struct VstParamInfo {
     pub integer: bool,
 }
 
+/// Shown on every row of a rack whose host crashed twice in a row with the
+/// same plugins; any change to the set of enabled plugins starts a new host.
+const RACK_CRASHING: &str =
+    "The plugin host keeps crashing, so the rack is off. Turn a plugin off to find the one that crashes.";
+
 #[derive(Clone, Debug)]
 pub enum VstState {
     Loading,
     Loaded,
     Failed(String),
+}
+
+/// Processing latency a plugin reports.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Latency {
+    pub frames: u32,
+    pub sample_rate: f64,
+}
+
+impl Latency {
+    pub fn millis(self) -> f64 {
+        if self.sample_rate > 0.0 {
+            f64::from(self.frames) * 1000.0 / self.sample_rate
+        } else {
+            0.0
+        }
+    }
 }
 
 /// Runtime info for one configured VST plugin (UI reads this to render
@@ -105,12 +163,28 @@ pub struct VstRuntime {
     /// The plugin ships its own editor window (openable via show_vst_ui).
     pub has_ui: bool,
     pub params: Vec<VstParamInfo>,
+    /// Reported processing latency (None until the host reports it, or
+    /// when the host cannot).
+    pub latency: Option<Latency>,
+}
+
+impl VstRuntime {
+    fn loading(cfg_id: u64) -> Self {
+        Self {
+            cfg_id,
+            state: VstState::Loading,
+            has_ui: false,
+            params: Vec::new(),
+            latency: None,
+        }
+    }
 }
 
 /// What a helper protocol line amounted to.
 #[derive(Default)]
 pub struct VstReplyOutcome {
-    /// Plugin load results arrived; the effects dialog should refresh.
+    /// Plugin load results (or latencies) arrived; the effects dialog
+    /// should refresh.
     pub structure_changed: bool,
     /// Parameter edits made in a plugin's native UI: (cfg_id, index, value).
     /// The caller persists these into the channel config.
@@ -118,7 +192,10 @@ pub struct VstReplyOutcome {
 }
 
 struct Slot {
+    /// 0 until the process is launched (a VST host waiting for its
+    /// predecessor to exit).
     pid: i32,
+    /// True from creation until the process has been reaped.
     alive: Rc<Cell<bool>>,
     expect_exit: Rc<Cell<bool>>,
     /// Set when the process died shortly after spawning (bad plugin, bad
@@ -127,18 +204,52 @@ struct Slot {
 }
 
 impl Slot {
+    fn new() -> Self {
+        Self {
+            pid: 0,
+            alive: Rc::new(Cell::new(true)),
+            expect_exit: Rc::new(Cell::new(false)),
+            failed: Rc::new(Cell::new(false)),
+        }
+    }
+
     fn running(&self) -> bool {
         self.alive.get() && !self.failed.get()
     }
 
-    fn kill(&self) {
-        if self.alive.get() {
-            self.expect_exit.set(true);
-            unsafe {
-                // Negative pid: the whole process group (Carla forks).
-                libc::kill(-self.pid, libc::SIGTERM);
-            }
+    /// Ask the process group to exit (SIGTERM: plugin state is saved on the
+    /// way out) and SIGKILL it if it is still around after `EXIT_GRACE`.
+    /// Returns the flag that turns false once the process is gone, or None
+    /// when there was nothing to stop.
+    fn kill(&self) -> Option<Rc<Cell<bool>>> {
+        self.expect_exit.set(true);
+        if self.pid <= 0 {
+            // Never launched: nothing to signal (and kill(-0) would hit
+            // our own process group).
+            self.alive.set(false);
+            return None;
         }
+        if !self.alive.get() {
+            return None;
+        }
+        let pid = self.pid;
+        unsafe {
+            // Negative pid: the whole process group (Carla forks).
+            libc::kill(-pid, libc::SIGTERM);
+        }
+        let alive = self.alive.clone();
+        glib::timeout_add_local_once(EXIT_GRACE, move || {
+            // Only while unreaped: the pid cannot have been reused yet.
+            if alive.get() {
+                eprintln!(
+                    "gleem-crossfade: effect helper {pid} did not exit in time; killing it"
+                );
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        });
+        Some(self.alive.clone())
     }
 }
 
@@ -150,12 +261,77 @@ struct ChainSlot {
     fails: u32,
 }
 
+/// One plugin as the VST host was told to load it.
+#[derive(Clone, PartialEq)]
+struct RackEntry {
+    cfg_id: u64,
+    /// Everything that requires a reload when it changes.
+    sig: String,
+    /// The `load`/`add` payload.
+    json: serde_json::Value,
+}
+
+fn rack_entries(cfg: &ChannelConfig) -> Vec<RackEntry> {
+    cfg.enabled_vsts()
+        .iter()
+        .map(|p| RackEntry {
+            cfg_id: p.id,
+            sig: format!(
+                "{}\x1f{}\x1f{}\x1f{}",
+                p.path,
+                p.label,
+                p.unique_id,
+                p.format.as_str()
+            ),
+            json: serde_json::json!({
+                "cfg_id": p.id,
+                "path": p.path,
+                "format": p.format.as_str(),
+                "name": p.name,
+                "label": p.label,
+                "unique_id": p.unique_id,
+                "active": true,
+                "params": p.params,
+            }),
+        })
+        .collect()
+}
+
+/// The protocol commands that turn a rack running `old` into `new`
+/// without reloading the plugins both have in common.
+fn rack_edit_commands(old: &[RackEntry], new: &[RackEntry]) -> Vec<serde_json::Value> {
+    let mut cmds = Vec::new();
+    let mut order: Vec<u64> = Vec::new();
+    for o in old {
+        if new.iter().any(|n| n.cfg_id == o.cfg_id && n.sig == o.sig) {
+            order.push(o.cfg_id);
+        } else {
+            cmds.push(serde_json::json!({ "cmd": "remove", "cfg_id": o.cfg_id }));
+        }
+    }
+    for n in new {
+        if !order.contains(&n.cfg_id) {
+            cmds.push(serde_json::json!({ "cmd": "add", "plugin": n.json }));
+            order.push(n.cfg_id);
+        }
+    }
+    let wanted: Vec<u64> = new.iter().map(|n| n.cfg_id).collect();
+    if order != wanted {
+        cmds.push(serde_json::json!({ "cmd": "reorder", "cfg_ids": wanted }));
+    }
+    cmds
+}
+
 struct VstSlot {
     slot: Slot,
+    /// JACK client name of this spawn.
+    node: String,
     stdin: Option<ChildStdin>,
-    /// Signature of the enabled plugin set the helper was started with;
-    /// a different set means respawn.
-    desc: String,
+    /// The plugins the helper has been told to host (or will load once
+    /// launched), in order.
+    plugins: Vec<RackEntry>,
+    /// Capabilities from the helper's `ready` reply; None until it arrives.
+    caps: Option<Vec<String>>,
     runtime: Vec<VstRuntime>,
     /// Consecutive quick deaths with this plugin set; at 2 we stop
     /// respawning so a crashing plugin can't cause a loop.
@@ -166,6 +342,26 @@ struct VstSlot {
     link_cancel: Option<Rc<Cell<bool>>>,
     /// Same pattern for the stdout-reader poll.
     reader_cancel: Rc<Cell<bool>>,
+}
+
+impl VstSlot {
+    /// Whether rack edits can be sent to the running helper. Until its
+    /// `ready` reply arrives this assumes the embedded script, which
+    /// supports them; a helper that reports caps without "edit" is
+    /// respawned instead.
+    fn can_edit(&self) -> bool {
+        self.slot.running()
+            && self
+                .caps
+                .as_ref()
+                .is_none_or(|c| c.iter().any(|x| x == "edit"))
+    }
+
+    fn send(&mut self, msg: &str) {
+        if let Some(stdin) = self.stdin.as_mut() {
+            let _ = writeln!(stdin, "{msg}");
+        }
+    }
 }
 
 impl Drop for VstSlot {
@@ -181,6 +377,11 @@ impl Drop for VstSlot {
 pub struct FxManager {
     chains: HashMap<u64, ChainSlot>,
     vsts: HashMap<u64, VstSlot>,
+    /// VST hosts asked to exit that are still running, per channel. A
+    /// replacement for the channel launches once they are all gone.
+    retiring: HashMap<u64, Vec<Rc<Cell<bool>>>>,
+    /// Per-spawn counter for unique JACK client names.
+    spawn_seq: u64,
     handler: Option<Rc<dyn Fn(FxEvent)>>,
 }
 
@@ -244,29 +445,58 @@ fn spawn_child(argv: &[String], envs: &[(String, String)], log: &str) -> Option<
     cmd.spawn().ok().map(|c| c.id() as i32)
 }
 
+/// Watch a helper process: `alive` turns false once it is reaped, then any
+/// members of its process group still around (Carla's UI bridges) are
+/// killed too. An unexpected exit reports `died`; an expected one (after
+/// `Slot::kill`) reports `exited`, if given.
+fn watch_child(
+    handler: Option<Rc<dyn Fn(FxEvent)>>,
+    slot: &Slot,
+    died: FxEvent,
+    exited: Option<FxEvent>,
+    min_uptime_failed: bool,
+) {
+    let pid = slot.pid;
+    LIVE.with(|live| live.borrow_mut().insert(pid));
+    let alive = slot.alive.clone();
+    let expect = slot.expect_exit.clone();
+    let failed = slot.failed.clone();
+    let started = Instant::now();
+    glib::child_watch_add_local(glib::Pid(pid), move |_, _| {
+        alive.set(false);
+        LIVE.with(|live| live.borrow_mut().remove(&pid));
+        unsafe {
+            // The group id stays reserved while members remain, so this
+            // can only reach leftovers of this helper.
+            libc::kill(-pid, libc::SIGKILL);
+        }
+        if expect.get() {
+            if let (Some(h), Some(ev)) = (&handler, &exited) {
+                h(ev.clone());
+            }
+            return;
+        }
+        if min_uptime_failed && started.elapsed().as_secs() < 5 {
+            failed.set(true);
+        }
+        if let Some(h) = &handler {
+            h(died.clone());
+        }
+    });
+}
+
+/// Same plugins (ids, binaries, classes) in the same order.
+fn same_rack(a: &[RackEntry], b: &[RackEntry]) -> bool {
+    a.len() == b.len()
+        && a
+            .iter()
+            .zip(b)
+            .all(|(x, y)| x.cfg_id == y.cfg_id && x.sig == y.sig)
+}
+
 impl FxManager {
     pub fn set_event_handler(&mut self, f: impl Fn(FxEvent) + 'static) {
         self.handler = Some(Rc::new(f));
-    }
-
-    fn watch(&self, pid: i32, slot: &Slot, event: FxEvent, min_uptime_failed: bool) {
-        let alive = slot.alive.clone();
-        let expect = slot.expect_exit.clone();
-        let failed = slot.failed.clone();
-        let handler = self.handler.clone();
-        let started = Instant::now();
-        glib::child_watch_add_local(glib::Pid(pid), move |_, _| {
-            alive.set(false);
-            if expect.get() {
-                return;
-            }
-            if min_uptime_failed && started.elapsed().as_secs() < 5 {
-                failed.set(true);
-            }
-            if let Some(h) = &handler {
-                h(event.clone());
-            }
-        });
     }
 
     // ---- LV2 chain ---------------------------------------------------------
@@ -302,12 +532,6 @@ impl FxManager {
         if fs::write(&path, &conf).is_err() {
             return;
         }
-        let slot = Slot {
-            pid: 0,
-            alive: Rc::new(Cell::new(true)),
-            expect_exit: Rc::new(Cell::new(false)),
-            failed: Rc::new(Cell::new(false)),
-        };
         let Some(pid) = spawn_child(
             &[
                 "pipewire".to_string(),
@@ -319,8 +543,14 @@ impl FxManager {
         ) else {
             return;
         };
-        let slot = Slot { pid, ..slot };
-        self.watch(pid, &slot, FxEvent::ChainDied(id), true);
+        let slot = Slot { pid, ..Slot::new() };
+        watch_child(
+            self.handler.clone(),
+            &slot,
+            FxEvent::ChainDied(id),
+            None,
+            true,
+        );
         self.chains.insert(id, ChainSlot { slot, conf, fails });
     }
 
@@ -332,6 +562,16 @@ impl FxManager {
     /// should wire the channel without it.
     pub fn chain_failed(&self, id: u64) -> bool {
         self.chains.get(&id).is_none_or(|c| !c.slot.running())
+    }
+
+    /// Whether the channel's chain process runs exactly `conf` (None: no
+    /// chain wanted, none running).
+    pub fn chain_is(&self, id: u64, conf: Option<&str>) -> bool {
+        match (self.chains.get(&id), conf) {
+            (Some(c), Some(conf)) => c.slot.running() && c.conf == conf,
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     /// Apply a control-port value to the live chain of a channel.
@@ -374,6 +614,12 @@ impl FxManager {
         self.vsts.get(&id).is_some_and(|c| c.slot.running())
     }
 
+    /// Whether the channel's VST host runs and takes rack edits live, so a
+    /// rack change needs no rewiring.
+    pub fn vst_editable(&self, id: u64) -> bool {
+        self.vsts.get(&id).is_some_and(VstSlot::can_edit)
+    }
+
     /// Runtime plugin/parameter info for the UI.
     pub fn vst_runtime(&self, id: u64) -> Vec<VstRuntime> {
         self.vsts
@@ -384,47 +630,144 @@ impl FxManager {
 
     pub fn kill_vst(&mut self, id: u64) {
         if let Some(c) = self.vsts.remove(&id) {
-            c.slot.kill();
+            self.retire(id, &c.slot);
+        }
+    }
+
+    /// Stop a VST host; a replacement for the channel waits until it is gone.
+    fn retire(&mut self, id: u64, slot: &Slot) {
+        if let Some(flag) = slot.kill() {
+            let list = self.retiring.entry(id).or_default();
+            list.retain(|f| f.get());
+            list.push(flag);
         }
     }
 
     /// Make sure a helper hosting exactly the channel's enabled VST plugins
-    /// runs (respawning when the set changed); returns whether one runs.
+    /// runs, editing a running one's rack live where possible (respawning
+    /// otherwise); returns whether one runs (or is about to).
     pub fn ensure_vst_host(&mut self, id: u64, cfg: &ChannelConfig) -> bool {
-        let enabled = cfg.enabled_vsts();
-        if enabled.is_empty() {
+        let entries = rack_entries(cfg);
+        if entries.is_empty() {
             self.kill_vst(id);
             return false;
         }
-        let desc: String = enabled
-            .iter()
-            .map(|p| {
-                format!(
-                    "{}\x1f{}\x1f{}\x1f{}\x1f{}",
-                    p.id,
-                    p.path,
-                    p.label,
-                    p.unique_id,
-                    p.format.as_str()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\x1e");
         let mut fails = 0;
-        if let Some(s) = self.vsts.get(&id)
-            && s.desc == desc {
+        if let Some(s) = self.vsts.get_mut(&id) {
+            if s.slot.pid == 0 && s.slot.alive.get() {
+                // Still waiting for its predecessor to exit: it will load
+                // the new set right away.
+                s.runtime = entries.iter().map(|e| VstRuntime::loading(e.cfg_id)).collect();
+                s.plugins = entries;
+                return true;
+            }
+            if same_rack(&s.plugins, &entries) {
                 if s.slot.running() {
                     return true;
                 }
                 if s.slot.failed.get() {
                     fails = s.fails + 1;
                     if fails >= 2 {
-                        return false; // known-bad set; wire without the rack
+                        // Known-bad set: wire without the rack, and say so
+                        // instead of leaving the rows "loading" forever.
+                        for rt in &mut s.runtime {
+                            if !matches!(rt.state, VstState::Failed(_)) {
+                                rt.state = VstState::Failed(RACK_CRASHING.to_string());
+                            }
+                        }
+                        return false;
                     }
                 }
+            } else if s.can_edit() {
+                for cmd in rack_edit_commands(&s.plugins, &entries) {
+                    s.send(&cmd.to_string());
+                }
+                let old_runtime = std::mem::take(&mut s.runtime);
+                s.runtime = entries
+                    .iter()
+                    .map(|e| {
+                        let kept = s
+                            .plugins
+                            .iter()
+                            .any(|o| o.cfg_id == e.cfg_id && o.sig == e.sig);
+                        old_runtime
+                            .iter()
+                            .find(|r| kept && r.cfg_id == e.cfg_id)
+                            .cloned()
+                            .unwrap_or_else(|| VstRuntime::loading(e.cfg_id))
+                    })
+                    .collect();
+                s.plugins = entries;
+                s.fails = 0;
+                return true;
             }
+        }
         self.kill_vst(id);
+        self.spawn_seq += 1;
+        let runtime = entries.iter().map(|e| VstRuntime::loading(e.cfg_id)).collect();
+        self.vsts.insert(
+            id,
+            VstSlot {
+                slot: Slot::new(),
+                node: vst_node_name(id, self.spawn_seq),
+                stdin: None,
+                plugins: entries,
+                caps: None,
+                runtime,
+                fails,
+                link_cancel: None,
+                reader_cancel: Rc::new(Cell::new(false)),
+            },
+        );
+        if self.predecessor_running(id) {
+            // Launched by launch_pending_vst once the old host has saved
+            // its plugin state and exited (or been killed).
+            return true;
+        }
+        if self.spawn_vst(id) {
+            true
+        } else {
+            self.vsts.remove(&id);
+            false
+        }
+    }
 
+    fn predecessor_running(&mut self, id: u64) -> bool {
+        let Some(list) = self.retiring.get_mut(&id) else {
+            return false;
+        };
+        list.retain(|f| f.get());
+        if list.is_empty() {
+            self.retiring.remove(&id);
+            return false;
+        }
+        true
+    }
+
+    /// Launch a channel's VST host that was waiting for its predecessor,
+    /// once no predecessor is running anymore.
+    pub fn launch_pending_vst(&mut self, id: u64) {
+        if self.predecessor_running(id) {
+            return;
+        }
+        let waiting = self
+            .vsts
+            .get(&id)
+            .is_some_and(|s| s.slot.pid == 0 && s.slot.alive.get());
+        if !waiting || self.spawn_vst(id) {
+            return;
+        }
+        self.vsts.remove(&id);
+        // Rewire the channel without the rack; deferred because the caller
+        // holds the audio manager's state borrowed.
+        if let Some(h) = self.handler.clone() {
+            glib::idle_add_local_once(move || h(FxEvent::VstHostDied(id)));
+        }
+    }
+
+    /// Start the helper process for the (waiting) slot of channel `id` and
+    /// send it the slot's plugin set.
+    fn spawn_vst(&mut self, id: u64) -> bool {
         let dir = fx_dir();
         let _ = fs::create_dir_all(&dir);
         let script = dir.join("vsthost.py");
@@ -436,73 +779,44 @@ impl FxManager {
         };
         let state_dir = vst_state_dir(id);
         let _ = fs::create_dir_all(&state_dir);
-        let slot = Slot {
-            pid: 0,
-            alive: Rc::new(Cell::new(true)),
-            expect_exit: Rc::new(Cell::new(false)),
-            failed: Rc::new(Cell::new(false)),
+        let handler = self.handler.clone();
+        let Some(s) = self.vsts.get_mut(&id) else {
+            return false;
         };
-        let Some((pid, mut stdin, stdout_fd)) = spawn_child_piped(
+        let Some((pid, stdin, stdout_fd)) = spawn_child_piped(
             &[
                 python.display().to_string(),
                 script.display().to_string(),
-                vst_node_name(id),
+                s.node.clone(),
                 state_dir.display().to_string(),
             ],
             &format!("gleem-crossfade-vst-ch{id}.log"),
         ) else {
             return false;
         };
-        let slot = Slot { pid, ..slot };
-        self.watch(pid, &slot, FxEvent::VstHostDied(id), true);
-
+        s.slot.pid = pid;
+        s.stdin = Some(stdin);
+        watch_child(
+            handler.clone(),
+            &s.slot,
+            FxEvent::VstHostDied(id),
+            Some(FxEvent::VstHostExited(id)),
+            true,
+        );
         // Forward every protocol line back through the event handler (which
         // re-enters handle_vst_reply outside of any Inner borrow).
-        let reader_cancel = Rc::new(Cell::new(false));
-        if let Some(handler) = self.handler.clone() {
-            watch_lines(stdout_fd, reader_cancel.clone(), move |line| {
+        if let Some(handler) = handler {
+            watch_lines(stdout_fd, s.reader_cancel.clone(), move |line| {
                 handler(FxEvent::VstReply(id, line))
             });
+        } else {
+            unsafe {
+                libc::close(stdout_fd);
+            }
         }
-
-        let plugins: Vec<serde_json::Value> = enabled
-            .iter()
-            .map(|p| {
-                serde_json::json!({
-                    "cfg_id": p.id,
-                    "path": p.path,
-                    "format": p.format.as_str(),
-                    "name": p.name,
-                    "label": p.label,
-                    "unique_id": p.unique_id,
-                    "active": true,
-                    "params": p.params,
-                })
-            })
-            .collect();
+        let plugins: Vec<&serde_json::Value> = s.plugins.iter().map(|p| &p.json).collect();
         let msg = serde_json::json!({ "cmd": "load", "plugins": plugins });
-        let _ = writeln!(stdin, "{msg}");
-        let runtime = enabled
-            .iter()
-            .map(|p| VstRuntime {
-                cfg_id: p.id,
-                state: VstState::Loading,
-                has_ui: false,
-                params: Vec::new(),
-            })
-            .collect();
-        self.vsts.insert(
-            id,
-            VstSlot {
-                slot,
-                stdin: Some(stdin),
-                desc,
-                runtime,
-                fails,
-                link_cancel: None,
-                reader_cancel,
-            },
-        );
+        s.send(&msg.to_string());
         true
     }
 
@@ -511,13 +825,17 @@ impl FxManager {
         let Some(slot) = self.vsts.get_mut(&id) else {
             return;
         };
-        if let Some(stdin) = slot.stdin.as_mut() {
-            let msg = serde_json::json!({
-                "cmd": "set", "cfg_id": cfg_id, "param": index, "value": value,
-            });
-            let _ = writeln!(stdin, "{msg}");
+        let msg = serde_json::json!({
+            "cmd": "set", "cfg_id": cfg_id, "param": index, "value": value,
+        });
+        slot.send(&msg.to_string());
+        // Mirror into the load payload (a host still waiting to launch
+        // loads it) and the runtime cache (a dialog rebuild shows it).
+        if let Some(p) = slot.plugins.iter_mut().find(|p| p.cfg_id == cfg_id)
+            && let Some(params) = p.json["params"].as_object_mut()
+        {
+            params.insert(index.to_string(), serde_json::json!(value));
         }
-        // Mirror into the runtime cache so a dialog rebuild shows the value.
         if let Some(rt) = slot.runtime.iter_mut().find(|r| r.cfg_id == cfg_id)
             && let Some(p) = rt.params.iter_mut().find(|p| p.index == index) {
                 p.value = value;
@@ -534,6 +852,16 @@ impl FxManager {
             return outcome;
         };
         match v["reply"].as_str() {
+            Some("ready") => {
+                slot.caps = Some(
+                    v["caps"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| c.as_str().map(str::to_string))
+                        .collect(),
+                );
+            }
             Some("loaded") => {
                 for item in v["plugins"].as_array().into_iter().flatten() {
                     let Some(cfg_id) = item["cfg_id"].as_u64() else {
@@ -569,12 +897,32 @@ impl FxManager {
                         rt.state = VstState::Failed(
                             item["error"]
                                 .as_str()
-                                .unwrap_or("could not load plugin")
+                                .unwrap_or("Could not load the plugin")
                                 .to_string(),
                         );
                     }
                 }
                 outcome.structure_changed = true;
+            }
+            Some("latency") => {
+                let sample_rate = v["sample_rate"].as_f64().unwrap_or(0.0);
+                for item in v["plugins"].as_array().into_iter().flatten() {
+                    let (Some(cfg_id), Some(frames)) =
+                        (item["cfg_id"].as_u64(), item["frames"].as_u64())
+                    else {
+                        continue;
+                    };
+                    let latency = Some(Latency {
+                        frames: u32::try_from(frames).unwrap_or(u32::MAX),
+                        sample_rate,
+                    });
+                    if let Some(rt) = slot.runtime.iter_mut().find(|r| r.cfg_id == cfg_id)
+                        && rt.latency != latency
+                    {
+                        rt.latency = latency;
+                        outcome.structure_changed = true;
+                    }
+                }
             }
             Some("param") => {
                 // Edited in the plugin's native window; mirror + persist.
@@ -593,6 +941,11 @@ impl FxManager {
                     outcome.params.push((cfg_id, index, value));
                 }
             }
+            Some("error" | "fatal") => {
+                if let Some(e) = v["error"].as_str() {
+                    eprintln!("gleem-crossfade: VST host for channel {id}: {e}");
+                }
+            }
             _ => {}
         }
         outcome
@@ -603,16 +956,14 @@ impl FxManager {
         let Some(slot) = self.vsts.get_mut(&id) else {
             return;
         };
-        if let Some(stdin) = slot.stdin.as_mut() {
-            let msg = serde_json::json!({ "cmd": "show_ui", "cfg_id": cfg_id, "on": on });
-            let _ = writeln!(stdin, "{msg}");
-        }
+        let msg = serde_json::json!({ "cmd": "show_ui", "cfg_id": cfg_id, "on": on });
+        slot.send(&msg.to_string());
     }
 
-    /// Keep trying to wire VSTIn.monitor → VST host → chain sink until the
-    /// helper's JACK ports exist. `pw-link` exits with "File exists" once a
-    /// link is up, which counts as success; "No such object" means the node
-    /// is not there yet.
+    /// Keep trying to wire VSTIn.monitor → VST host → chain sink until all
+    /// four links are confirmed by `pw-link -l` (the helper's JACK ports
+    /// appear some time after it starts). `pw-link`'s own exit status is
+    /// not trusted: "File exists" only means *a* matching link exists.
     pub fn start_vst_links(&mut self, id: u64) {
         let Some(c) = self.vsts.get_mut(&id) else {
             return;
@@ -623,20 +974,25 @@ impl FxManager {
         let cancel = Rc::new(Cell::new(false));
         c.link_cancel = Some(cancel.clone());
         let vstin = vstin_sink_name(id);
-        let vst = vst_node_name(id);
+        let vst = c.node.clone();
         let sink = chain_sink_name(id);
-        let script = format!(
-            "pw-link '{vstin}:monitor_FL' '{vst}:audio-in1' 2>&1; \
-             pw-link '{vstin}:monitor_FR' '{vst}:audio-in2' 2>&1; \
-             pw-link '{vst}:audio-out1' '{sink}:playback_FL' 2>&1; \
-             pw-link '{vst}:audio-out2' '{sink}:playback_FR' 2>&1; \
-             exit 0"
-        );
+        let pairs = [
+            (format!("{vstin}:monitor_FL"), format!("{vst}:audio-in1")),
+            (format!("{vstin}:monitor_FR"), format!("{vst}:audio-in2")),
+            (format!("{vst}:audio-out1"), format!("{sink}:playback_FL")),
+            (format!("{vst}:audio-out2"), format!("{sink}:playback_FR")),
+        ];
+        let mut script = String::new();
+        for (out, inp) in &pairs {
+            script.push_str(&format!("pw-link '{out}' '{inp}' >/dev/null 2>&1; "));
+        }
+        script.push_str("pw-link -l; exit 0");
         let alive = c.slot.alive.clone();
         let handler = self.handler.clone();
         let tries = Rc::new(Cell::new(0u32));
         let done = Rc::new(Cell::new(false));
-        glib::timeout_add_local(std::time::Duration::from_millis(800), move || {
+        let pairs = Rc::new(pairs);
+        glib::timeout_add_local(Duration::from_millis(800), move || {
             if cancel.get() || done.get() || !alive.get() {
                 return glib::ControlFlow::Break;
             }
@@ -651,18 +1007,20 @@ impl FxManager {
             }
             let proc = gio::Subprocess::newv(
                 &["sh".as_ref(), "-c".as_ref(), script.as_ref()],
-                gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_MERGE,
+                gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE,
             );
             if let Ok(proc) = proc {
                 let done = done.clone();
+                let pairs = pairs.clone();
                 proc.communicate_utf8_async(
                     None,
                     None::<&gio::Cancellable>,
                     move |res| {
                         if let Ok((Some(out), _)) = res
-                            && !out.contains("No such object") {
-                                done.set(true);
-                            }
+                            && links_present(&out, &pairs[..])
+                        {
+                            done.set(true);
+                        }
                     },
                 );
             }
@@ -679,14 +1037,142 @@ impl FxManager {
         let _ = fs::remove_dir_all(vst_state_dir(id));
     }
 
-    pub fn shutdown_all(&mut self) {
+    /// Stop every helper. Returns the exit flags of those still running
+    /// (each turns false once its process is gone, at the latest
+    /// `EXIT_GRACE` plus a SIGKILL from now); see `when_exited`.
+    pub fn shutdown_all(&mut self) -> Vec<Rc<Cell<bool>>> {
+        let mut flags = Vec::new();
         for (_, c) in self.chains.drain() {
-            c.slot.kill();
+            flags.extend(c.slot.kill());
         }
-        for (_, c) in self.vsts.drain() {
-            c.slot.kill();
+        let ids: Vec<u64> = self.vsts.keys().copied().collect();
+        for id in ids {
+            self.kill_vst(id);
+        }
+        for list in self.retiring.values_mut() {
+            list.retain(|f| f.get());
+            flags.extend(list.iter().cloned());
+        }
+        flags
+    }
+}
+
+/// Run `done` once every flag from `shutdown_all` has turned false.
+pub fn when_exited(flags: Vec<Rc<Cell<bool>>>, done: impl FnOnce() + 'static) {
+    if flags.iter().all(|f| !f.get()) {
+        done();
+        return;
+    }
+    let mut done = Some(done);
+    glib::timeout_add_local(Duration::from_millis(50), move || {
+        if flags.iter().any(|f| f.get()) {
+            return glib::ControlFlow::Continue;
+        }
+        if let Some(done) = done.take() {
+            done();
+        }
+        glib::ControlFlow::Break
+    });
+}
+
+/// Whether `pw-link -l` output shows every (output port, input port) pair
+/// linked. The listing prints each port unindented, followed by its links
+/// as indented `|-> peer` (output side) or `|<- peer` (input side) lines.
+fn links_present(listing: &str, pairs: &[(String, String)]) -> bool {
+    let mut found: HashSet<(&str, &str)> = HashSet::new();
+    let mut port: Option<&str> = None;
+    for line in listing.lines() {
+        let trimmed = line.trim();
+        if let Some(peer) = trimmed.strip_prefix("|->") {
+            if let Some(p) = port {
+                found.insert((p, peer.trim()));
+            }
+        } else if let Some(peer) = trimmed.strip_prefix("|<-") {
+            if let Some(p) = port {
+                found.insert((peer.trim(), p));
+            }
+        } else if !line.starts_with(char::is_whitespace) && !trimmed.is_empty() {
+            port = Some(trimmed);
         }
     }
+    pairs
+        .iter()
+        .all(|(o, i)| found.contains(&(o.as_str(), i.as_str())))
+}
+
+/// Kill VST hosts left behind by an earlier session of this app. They are
+/// normally taken down by PR_SET_PDEATHSIG, but a host hanging in its
+/// shutdown survives it (older hosts had no watchdog), keeps its plugins
+/// and ports, and holds on to its JACK client. Hosts are recognized by
+/// running this config directory's copy of the script; hosts whose parent
+/// is a running Crossfade (another instance) are left alone.
+pub fn reap_orphans() {
+    let script = fx_dir().join("vsthost.py");
+    let script = script.to_string_lossy();
+    let me = std::process::id() as i32;
+    let Ok(dir) = fs::read_dir("/proc") else {
+        return;
+    };
+    let mut victims = Vec::new();
+    for entry in dir.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        let argv: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
+        let is_host = argv.get(1).is_some_and(|a| *a == script.as_bytes())
+            && argv
+                .get(2)
+                .is_some_and(|a| a.starts_with(b"Crossfade_Ch"));
+        if !is_host {
+            continue;
+        }
+        let Some((ppid, start)) = proc_stat(pid) else {
+            continue;
+        };
+        let parent_comm = fs::read_to_string(format!("/proc/{ppid}/comm")).unwrap_or_default();
+        if ppid == me || parent_comm.trim() == "gleem-crossfade" {
+            continue;
+        }
+        eprintln!("gleem-crossfade: stopping effect host {pid} left over from an earlier session");
+        unsafe {
+            libc::kill(-pid, libc::SIGTERM);
+            libc::kill(pid, libc::SIGTERM);
+        }
+        victims.push((pid, start));
+    }
+    if victims.is_empty() {
+        return;
+    }
+    glib::timeout_add_local_once(EXIT_GRACE, move || {
+        for (pid, start) in victims {
+            // Same process (pid not reused meanwhile)?
+            if proc_stat(pid).is_some_and(|(_, s)| s == start) {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    });
+}
+
+/// (parent pid, start time) of a process, from /proc/<pid>/stat.
+fn proc_stat(pid: i32) -> Option<(i32, u64)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name may contain spaces and parentheses; fields after
+    // the last ')' are plain: state ppid pgrp ... starttime (field 22).
+    let rest = &stat[stat.rfind(')')? + 2..];
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let ppid = fields.get(1)?.parse().ok()?;
+    let start = fields.get(19)?.parse().ok()?;
+    Some((ppid, start))
 }
 
 /// Like `spawn_child` but with piped stdin/stdout for the JSON protocol
@@ -957,4 +1443,88 @@ context.modules = [
         out_l = last[0],
         out_r = last[1],
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(cfg_id: u64, sig: &str) -> RackEntry {
+        RackEntry {
+            cfg_id,
+            sig: sig.to_string(),
+            json: serde_json::json!({ "cfg_id": cfg_id }),
+        }
+    }
+
+    fn cmds(old: &[RackEntry], new: &[RackEntry]) -> Vec<String> {
+        rack_edit_commands(old, new)
+            .iter()
+            .map(|c| match c["cmd"].as_str().unwrap() {
+                "remove" => format!("remove {}", c["cfg_id"]),
+                "add" => format!("add {}", c["plugin"]["cfg_id"]),
+                "reorder" => format!("reorder {}", c["cfg_ids"]),
+                other => other.to_string(),
+            })
+            .collect::<Vec<_>>()
+    }
+
+    #[test]
+    fn rack_edits_are_minimal() {
+        let (a, b, c) = (entry(1, "a"), entry(2, "b"), entry(3, "c"));
+        // Unchanged: nothing to send.
+        assert!(cmds(&[a.clone(), b.clone()], &[a.clone(), b.clone()]).is_empty());
+        // Removal keeps the rest in place.
+        assert_eq!(cmds(&[a.clone(), b.clone(), c.clone()], &[a.clone(), c.clone()]), ["remove 2"]);
+        // Additions append; no reorder when they belong at the end.
+        assert_eq!(cmds(std::slice::from_ref(&a), &[a.clone(), b.clone()]), ["add 2"]);
+        // An addition in front needs a reorder.
+        assert_eq!(
+            cmds(std::slice::from_ref(&a), &[b.clone(), a.clone()]),
+            ["add 2", "reorder [2,1]"]
+        );
+        // Swapping two plugins reloads neither.
+        assert_eq!(cmds(&[a.clone(), b.clone()], &[b.clone(), a.clone()]), ["reorder [2,1]"]);
+        // A changed binary/class for the same id is a reload.
+        let a2 = entry(1, "a2");
+        assert_eq!(cmds(&[a.clone(), b.clone()], &[a2, b.clone()]), [
+            "remove 1",
+            "add 1",
+            "reorder [1,2]"
+        ]);
+    }
+
+    #[test]
+    fn links_are_checked_per_pair() {
+        let listing = "\
+Crossfade_Ch9_VSTIn:monitor_FL
+  |-> Crossfade_Ch9_VST_7_2:audio-in1
+Crossfade_Ch9_VSTIn:monitor_FR
+  |-> Crossfade_Ch9_VST_7_1:audio-in2
+Crossfade_Ch9_VST_7_2:audio-out1
+  |-> Crossfade_Ch9_FX:playback_FL
+Crossfade_Ch9_FX:playback_FL
+  |<- Crossfade_Ch9_VST_7_2:audio-out1
+";
+        let pair = |o: &str, i: &str| (o.to_string(), i.to_string());
+        assert!(links_present(
+            listing,
+            &[
+                pair("Crossfade_Ch9_VSTIn:monitor_FL", "Crossfade_Ch9_VST_7_2:audio-in1"),
+                pair("Crossfade_Ch9_VST_7_2:audio-out1", "Crossfade_Ch9_FX:playback_FL"),
+            ]
+        ));
+        // Linked to the old host's port, not the new one's.
+        assert!(!links_present(
+            listing,
+            &[pair("Crossfade_Ch9_VSTIn:monitor_FR", "Crossfade_Ch9_VST_7_2:audio-in2")]
+        ));
+    }
+
+    #[test]
+    fn latency_in_milliseconds() {
+        let l = Latency { frames: 480, sample_rate: 48000.0 };
+        assert!((l.millis() - 10.0).abs() < 1e-9);
+        assert_eq!(Latency { frames: 480, sample_rate: 0.0 }.millis(), 0.0);
+    }
 }

@@ -1937,7 +1937,7 @@ fn wire_strip(app: &Rc<App>, strip: &ChannelStrip, id: u64) {
             let on_structure = {
                 let app = app.clone();
                 Rc::new(move |id: u64| {
-                    app.manager.rebuild_channel(id);
+                    app.manager.apply_channel_effects(id);
                     schedule_save(&app);
                     update_sidebar(&app);
                     let cfg = app.config.borrow();
@@ -2424,6 +2424,9 @@ fn wire_quit(app: &Rc<App>, application: &adw::Application, window: &adw::Applic
     quit.connect_activate(move |_, _| {
         remember_window(&app, &window);
         app.config.borrow().save();
+        // Shutting down can take a few seconds (effect hosts save plugin
+        // state on their way out); don't leave a dead window on screen.
+        window.set_visible(false);
         // Leave controller pads dark instead of frozen at the last state.
         let lit: Vec<(String, u8, u8)> = app.midi_led.borrow_mut().drain().map(|(k, _)| k).collect();
         let off = app.config.borrow().midi.off_velocity;
@@ -2448,7 +2451,10 @@ fn wire_quit(app: &Rc<App>, application: &adw::Application, window: &adw::Applic
                 }
             }));
         }
-        glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+        // Safety net for an unresponsive audio server. Longer than the
+        // effect hosts' exit grace period (fx::EXIT_GRACE), so a host that
+        // hangs is SIGKILLed before we give up waiting on it.
+        glib::timeout_add_local_once(Duration::from_millis(6500), move || {
             if !done.replace(true) {
                 finish();
             }
