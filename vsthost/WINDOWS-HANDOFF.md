@@ -1,0 +1,148 @@
+# Windows VST3 support: handoff notes
+
+Notes for whoever picks up `feat/windows-vst` on a Windows machine. Delete
+this file once the checklist below is done and the branch is ready to
+merge.
+
+## Where things stand
+
+- Branch `feat/windows-vst` sits on top of `feat/multi-mix` (PR #47, the
+  user-defined mixes). Merge or rebase it after #47.
+- The design, the protocol and the file map are in `vsthost/README.md` and
+  in the `vsthost/` and `audio/wasapi/fxhost.rs` entries of `CLAUDE.md`.
+  Read those first.
+- Written on Linux. Verified so far:
+  - The host's portable core: `make -C vsthost test` against LSP's VST3
+    bundle on Linux passes (loading, processing, parameters, bypass,
+    state save/restore, killed host).
+  - The Windows Rust code type-checks and passes clippy from Linux
+    (`x86_64-pc-windows-gnu`, nothing linked or run).
+- **Never compiled:** `vsthost/src/editor_win.cpp`, the `_WIN32` halves of
+  `transport.cpp` and `main.cpp`, `vsthost.vcxproj` and `build.ps1`.
+  Expect a round of compile fixes.
+- **Never run:** anything on Windows. The engine's FX stage (`engine.rs`
+  `process`), `fxhost.rs` (shared memory, events, job object, process
+  handling) and Windows discovery in `vst.rs`.
+
+## Setup
+
+Requirements: Rust, git, the gvsbuild GTK4 bundle in `C:\gtk`, Visual
+Studio 2022 (or Build Tools) with the C++ workload. Also the WDK and Inno
+Setup 6 for the driver and the installer.
+
+```powershell
+.\vsthost\build.ps1                # fetches the pinned VST3 SDK, builds the host
+$env:PKG_CONFIG_PATH = 'C:\gtk\lib\pkgconfig'
+$env:Path = "C:\gtk\bin;$env:Path"
+$env:LIB = "C:\gtk\lib;$env:LIB"
+cargo clippy -- -D warnings
+cargo build
+$env:CROSSFADE_VSTHOST = "$PWD\vsthost\build\x64\Release\crossfade-vsthost.exe"
+.\target\debug\gleem-crossfade.exe
+```
+
+Without the Crossfade driver installed, set `CROSSFADE_ALLOW_NO_DRIVER=1`.
+Only the Monitor mix works then, which is enough to hear and meter
+effects.
+
+## Where to look when something goes wrong
+
+The app's `glib::user_*_dir()` resolve to `%LOCALAPPDATA%` on Windows.
+
+| What | Where |
+|---|---|
+| Host stderr, per channel | `%LOCALAPPDATA%\gleem-crossfade-vst-ch<id>.log` |
+| Saved plugin state | `%LOCALAPPDATA%\gleem-crossfade\vst-state\ch<id>\p<plugin>.vst3state` |
+| Discovery cache | `%LOCALAPPDATA%\gleem-crossfade\vst-scan-v2.json` (delete it to re-probe) |
+| Config | `%LOCALAPPDATA%\gleem-crossfade\config.json` (`vst_plugins` per channel) |
+| App messages | the console of a debug build (`gleem-crossfade: …` lines) |
+
+You can also run the host by hand:
+
+- `crossfade-vsthost.exe --probe "C:\Program Files\Common Files\VST3\X.vst3"`
+  prints one JSON line per effect.
+- `gleem-crossfade.exe --list-vst` prints what the picker will offer.
+- `--shm` mode needs the engine's mapping. To test it without the app,
+  port `vsthost/test/test_host.cpp` to Windows: swap fork/pipes for
+  `CreateProcess`; `Transport::create` already has a Windows version.
+
+## Compile issues to expect
+
+- Our sources build at `/W4 /WX`; the SDK is an `/external:I` include with
+  its warnings off. If SDK headers still warn, check the vcxproj's
+  `ExternalWarningLevel` before adding pragmas. Likely `/W4` hits in our
+  own code are conversions (C4244/C4267) and unreferenced parameters
+  (C4100).
+- `editor_win.cpp` uses `GetDpiForWindow`, `AdjustWindowRectExForDpi` and
+  `SetProcessDpiAwarenessContext` (Windows 10 1607 or later). They need
+  `_WIN32_WINNT >= 0x0A00`, which the 10.0.26100 SDK uses by default.
+- `textconv.h` assumes `Steinberg::char16` is `char16_t` on MSVC.
+- The SDK's `stringconvert.cpp` uses `<codecvt>`, deprecated in C++17.
+  `_SILENCE_ALL_CXX17_DEPRECATION_WARNINGS` is defined for that.
+
+## Test checklist
+
+Use any free VST3 effect, for example TDR Nova or Valhalla Supermassive.
+VST2-only plugins (ReaPlugs, the RNNoise `.dll`) are not listed on
+Windows by design.
+
+- [ ] `vsthost\build.ps1` and `cargo clippy -- -D warnings` are clean.
+- [ ] Discovery: the picker (and `--list-vst`) lists the installed VST3
+      effects, not instruments. A second scan comes from the cache.
+- [ ] Add a plugin to a mic or app channel:
+  - [ ] the dialog goes from "Loading…" to parameter rows
+  - [ ] the audio changes and the channel meter shows the processed
+        signal
+- [ ] No crackles at idle with one or two plugins. The engine waits at
+      most `FX_DEADLINE` (3 ms) per tick for all hosts; a miss is a
+      silent 5 ms block. If heavy plugins (big reverbs, neural noise
+      suppression) cause misses, tune `FX_DEADLINE` in `engine.rs`.
+- [ ] Parameter sliders are audible and survive a restart (config
+      values).
+- [ ] The editor window button:
+  - [ ] the window opens in front and is sized to the plugin
+  - [ ] it is resizable when the plugin is
+  - [ ] it stays sharp at 150% scaling and when moved between monitors
+        with different DPI
+  - [ ] edits made in it move the dialog's sliders
+  - [ ] closing it writes the `.vst3state` file
+- [ ] A preset loaded inside a plugin's editor is reported back:
+      sliders update and the config is saved.
+- [ ] Restart the app: plugin state (including non-parameter state) is
+      restored.
+- [ ] Reorder, disable and remove plugins: the host restarts with the
+      new set. Old state is saved before the new host loads it
+      (`FxHosts::stop` waits up to 2 s).
+- [ ] Kill `crossfade-vsthost.exe` in Task Manager: the channel plays
+      dry, then the host comes back. Kill it twice within 5 s of
+      starting: the dialog shows "keeps crashing" and the channel stays
+      dry until the plugin set changes.
+- [ ] Kill `gleem-crossfade.exe`: no orphaned hosts remain (job
+      object).
+- [ ] Quit from the tray, and run the installer over a running app
+      (`--quit`): the hosts exit and state is saved.
+- [ ] Installer (`packaging\windows\build-installer.ps1`):
+      `bin\crossfade-vsthost.exe` and `THIRD-PARTY-NOTICES.txt` are
+      installed, and the installed app finds the host without
+      `CROSSFADE_VSTHOST`.
+- [ ] Two channels with plugins at once: the hosts run in parallel and
+      there are no misses.
+
+## Design decisions to keep (or consciously change)
+
+- One host process per channel, like Linux; a crash only costs that
+  channel.
+- The engine hands a channel to its host only after the host says
+  `ready`. Until then, and while plugins load, the channel plays dry.
+- A missed block is silence, not the dry signal: a noise gate or
+  suppressor that briefly lets everything through is worse than a
+  dropout.
+- Parameters are addressed by VST3 `ParamID` and carry plain values.
+- State is restored after `setupProcessing`: LSP's compressor divided by
+  a zero sample rate otherwise. Config parameter values are applied on
+  top of it.
+- The editor runs per-monitor DPI v2 with `IPlugViewContentScaleSupport`.
+  If non-scaling plugins look tiny on HiDPI screens, system-aware DPI is
+  the fallback to consider.
+- VST3 only and x64 only. VST2 would need a clean-room header, because
+  Steinberg no longer licenses the VST2 SDK.
