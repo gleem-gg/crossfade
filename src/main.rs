@@ -104,6 +104,8 @@ fn main() -> glib::ExitCode {
         }
     });
     app.set_accels_for_action("app.quit", &["<primary>q"]);
+    #[cfg(target_os = "linux")]
+    app.set_accels_for_action("win.preferences", &["<primary>comma"]);
     app.run()
 }
 

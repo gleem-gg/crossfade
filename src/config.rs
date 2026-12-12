@@ -19,6 +19,17 @@ pub const MIX_COLORS: [&str; 8] = [
     "#62a0ea", "#f66151", "#c061cb", "#57e389", "#f8e45c", "#ffa348", "#5bc8af", "#dc8add",
 ];
 
+/// Latency of Crossfade's PipeWire loopbacks: default and allowed range (ms).
+pub const DEFAULT_LOOPBACK_LATENCY_MS: u32 = 30;
+pub const MIN_LOOPBACK_LATENCY_MS: u32 = 1;
+pub const MAX_LOOPBACK_LATENCY_MS: u32 = 200;
+/// Loopback latency on the monitoring path in low-latency monitoring mode.
+pub const LOW_LATENCY_MS: u32 = 10;
+/// Longest per-channel lip-sync delay (ms).
+pub const MAX_DELAY_MS: u32 = 500;
+/// Input gain range (dB).
+pub const MAX_GAIN_DB: f64 = 24.0;
+
 /// Default names offered when adding channels via "+".
 pub const TEMPLATE_NAMES: [&str; 6] = ["Game", "Music", "Voice Chat", "Browser", "SFX", "Aux"];
 
@@ -201,6 +212,32 @@ impl Default for VstPluginConfig {
     }
 }
 
+/// Which side of the channel's input feeds it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputMap {
+    #[default]
+    Stereo,
+    /// Only the left input channel, on both sides (a mono microphone on
+    /// input 1 of a two-channel interface).
+    Left,
+    /// Only the right input channel, on both sides.
+    Right,
+}
+
+/// Where a channel's level meter measures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeterTap {
+    /// The raw input, before gain and effects.
+    Input,
+    /// After input conditioning and effects.
+    #[default]
+    PostEffects,
+    /// What the channel sends into the Monitor mix (after its fader).
+    PostFader,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChannelConfig {
@@ -248,6 +285,22 @@ pub struct ChannelConfig {
     /// where each channel's sink is created on demand.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_slot: Option<u8>,
+    /// Lip-sync delay (ms, 0–`MAX_DELAY_MS`) in microphone mixes, e.g. to
+    /// line a microphone up with a webcam's video latency.
+    pub delay_ms: u32,
+    /// Also delay the channel in hardware-output mixes (normally they stay
+    /// instant: monitoring yourself with a delay is unusable).
+    pub delay_output_mixes: bool,
+    /// Input conditioning, applied before the effects: which input side
+    /// feeds the channel, gain (dB), balance (-1 left … 1 right) and
+    /// polarity.
+    pub input_map: InputMap,
+    pub gain_db: f64,
+    pub balance: f64,
+    pub invert_phase: bool,
+    /// Pass audio around every effect without touching their settings.
+    pub effects_bypassed: bool,
+    pub meter_tap: MeterTap,
 }
 
 impl Default for ChannelConfig {
@@ -270,6 +323,14 @@ impl Default for ChannelConfig {
             next_effect_id: 1,
             vst_plugins: Vec::new(),
             device_slot: None,
+            delay_ms: 0,
+            delay_output_mixes: false,
+            input_map: InputMap::Stereo,
+            gain_db: 0.0,
+            balance: 0.0,
+            invert_phase: false,
+            effects_bypassed: false,
+            meter_tap: MeterTap::PostEffects,
         }
     }
 }
@@ -332,22 +393,54 @@ impl ChannelConfig {
             .or_insert_with(|| SendConfig::fresh(mix))
     }
 
-    /// Effects that should actually be instantiated in the chain.
+    /// Effects that should actually be instantiated in the chain (none
+    /// while the channel's effects are bypassed).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn enabled_effects(&self) -> Vec<&EffectConfig> {
-        self.effects.iter().filter(|e| e.enabled).collect()
+        self.effects
+            .iter()
+            .filter(|e| e.enabled && !self.effects_bypassed)
+            .collect()
     }
 
-    /// VST plugins that should actually be loaded into the rack.
+    /// VST plugins that should actually be loaded into the rack (none while
+    /// the channel's effects are bypassed).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn enabled_vsts(&self) -> Vec<&VstPluginConfig> {
-        self.vst_plugins.iter().filter(|p| p.enabled).collect()
+        self.vst_plugins
+            .iter()
+            .filter(|p| p.enabled && !self.effects_bypassed)
+            .collect()
     }
 
-    /// Whether this channel routes through an FX bridge at all.
+    /// Whether any effect is switched on, bypassed or not.
+    pub fn has_enabled_fx(&self) -> bool {
+        self.effects.iter().any(|e| e.enabled) || self.vst_plugins.iter().any(|p| p.enabled)
+    }
+
+    /// Whether this channel's audio runs through effects right now.
     pub fn fx_active(&self) -> bool {
-        self.effects.iter().any(|e| e.enabled)
-            || self.vst_plugins.iter().any(|p| p.enabled)
+        !self.effects_bypassed && self.has_enabled_fx()
+    }
+
+    /// Whether the input conditioning does anything (mapping, gain,
+    /// balance or polarity differ from a plain stereo pass-through).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn conditioning_active(&self) -> bool {
+        self.input_map != InputMap::Stereo
+            || self.gain_db != 0.0
+            || self.balance != 0.0
+            || self.invert_phase
+    }
+
+    /// Linear gain of the left and right lane after mapping: input gain,
+    /// balance (the far side is attenuated, the center stays at unity) and
+    /// polarity.
+    pub fn lane_gains(&self) -> [f64; 2] {
+        let gain = 10f64.powf(self.gain_db.clamp(-MAX_GAIN_DB, MAX_GAIN_DB) / 20.0);
+        let sign = if self.invert_phase { -1.0 } else { 1.0 };
+        let b = self.balance.clamp(-1.0, 1.0);
+        [sign * gain * (1.0 - b).min(1.0), sign * gain * (1.0 + b).min(1.0)]
     }
 
     /// Append an effect and return a reference to it.
@@ -536,6 +629,38 @@ impl Default for UiConfig {
             window_width: 1280,
             window_height: 720,
             maximized: false,
+        }
+    }
+}
+
+/// Linux (PipeWire) routing settings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LinuxAudioConfig {
+    /// Latency of every loopback Crossfade creates (ms). Lower means less
+    /// delay; too low crackles on a loaded system.
+    pub loopback_latency_ms: u32,
+    /// Run the path to hardware-output mixes (what you hear) at
+    /// `LOW_LATENCY_MS`, whatever the loopback latency is.
+    pub low_latency_monitoring: bool,
+}
+
+impl Default for LinuxAudioConfig {
+    fn default() -> Self {
+        Self {
+            loopback_latency_ms: DEFAULT_LOOPBACK_LATENCY_MS,
+            low_latency_monitoring: false,
+        }
+    }
+}
+
+impl LinuxAudioConfig {
+    /// Latency of the loopbacks leading to hardware outputs.
+    pub fn monitoring_latency_ms(&self) -> u32 {
+        if self.low_latency_monitoring {
+            self.loopback_latency_ms.min(LOW_LATENCY_MS)
+        } else {
+            self.loopback_latency_ms
         }
     }
 }
@@ -807,6 +932,7 @@ pub struct Config {
     pub setup_done: bool,
     pub wave_xlr: WaveXlrConfig,
     pub midi: MidiConfig,
+    pub linux_audio: LinuxAudioConfig,
 }
 
 impl Default for Config {
@@ -844,6 +970,7 @@ impl Config {
             setup_done: false,
             wave_xlr: WaveXlrConfig::default(),
             midi: MidiConfig::default(),
+            linux_audio: LinuxAudioConfig::default(),
         }
     }
 }
@@ -975,7 +1102,22 @@ impl Config {
             ch.effects.retain(|fx| !fx.uri.is_empty());
             ch.vst_plugins.retain(|p| !p.path.is_empty());
             ch.next_effect_id = ch.next_effect_id.max(max_fx + 1);
+            ch.delay_ms = ch.delay_ms.min(MAX_DELAY_MS);
+            ch.gain_db = if ch.gain_db.is_finite() {
+                ch.gain_db.clamp(-MAX_GAIN_DB, MAX_GAIN_DB)
+            } else {
+                0.0
+            };
+            ch.balance = if ch.balance.is_finite() {
+                ch.balance.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
         }
+        cfg.linux_audio.loopback_latency_ms = cfg
+            .linux_audio
+            .loopback_latency_ms
+            .clamp(MIN_LOOPBACK_LATENCY_MS, MAX_LOOPBACK_LATENCY_MS);
         cfg.channels.truncate(MAX_CHANNELS);
         cfg.next_channel_id = cfg.next_channel_id.max(max_id + 1);
         cfg.normalize_mixes();
@@ -1298,6 +1440,46 @@ impl Config {
         } else {
             (s.volume * m.volume, s.muted || m.muted)
         })
+    }
+
+    /// Whether a channel's lip-sync delay applies to its send into a mix:
+    /// always for microphone mixes (what the audience gets), for
+    /// hardware-output mixes only when the channel asks for it.
+    pub fn delays_send(&self, channel: u64, mix: MixId) -> bool {
+        let (Some(c), Some(m)) = (self.channel(channel), self.mix(mix)) else {
+            return false;
+        };
+        c.delay_ms > 0 && (!m.is_output() || c.delay_output_mixes)
+    }
+
+    /// Latency (ms) of the PipeWire loopback carrying a channel's send into
+    /// a mix: the base (or monitoring) latency plus its lip-sync delay.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn send_latency_ms(&self, channel: u64, mix: MixId) -> u32 {
+        let base = if self.mix(mix).is_some_and(MixConfig::is_output) {
+            self.linux_audio.monitoring_latency_ms()
+        } else {
+            self.linux_audio.loopback_latency_ms
+        };
+        let delay = if self.delays_send(channel, mix) {
+            self.channel(channel).map_or(0, |c| c.delay_ms)
+        } else {
+            0
+        };
+        base + delay
+    }
+
+    /// Factor applied to a channel's measured peaks for its meter tap: the
+    /// Monitor send's gain (on the cubic volume curve) for `PostFader`, 1
+    /// otherwise.
+    pub fn meter_gain(&self, channel: u64) -> f64 {
+        match self.channel(channel).map(|c| c.meter_tap) {
+            Some(MeterTap::PostFader) => match self.send_levels(channel, MixId::MONITOR) {
+                Some((_, true)) | None => 0.0,
+                Some((v, false)) => v.clamp(0.0, 1.0).powi(3),
+            },
+            _ => 1.0,
+        }
     }
 
     /// Add a mix. Every channel's send into it starts as a copy of its send
@@ -1645,6 +1827,99 @@ mod tests {
         assert!(json.contains(r#""monitor""#) && json.contains(r#""5""#));
         let back: BTreeMap<MixId, SendConfig> = serde_json::from_str(&json).unwrap();
         assert_eq!(back.len(), 2);
+    }
+
+    #[test]
+    fn configs_without_processing_settings_load_with_defaults() {
+        // As written by 0.10/0.11: no latency section, no per-channel
+        // conditioning, delay or meter tap.
+        let old = r##"{
+            "next_channel_id": 4,
+            "channels": [
+                {"id": 1, "name": "Microphone", "assignment": {"kind": "source", "name": "mic"},
+                 "effects": [{"id": 1, "uri": "urn:x", "name": "X", "enabled": true}]},
+                {"id": 3, "name": "Music", "assignment": {"kind": "app", "apps": ["Spotify"]}}
+            ],
+            "mixes": [{"id": "monitor", "kind": {"kind": "output"}},
+                      {"id": "stream", "kind": {"kind": "virtual_mic"}}]
+        }"##;
+        let cfg = serde_json::from_str::<Config>(old).unwrap().normalized();
+        assert_eq!(cfg.linux_audio.loopback_latency_ms, DEFAULT_LOOPBACK_LATENCY_MS);
+        assert!(!cfg.linux_audio.low_latency_monitoring);
+        let mic = cfg.channel(1).unwrap();
+        assert_eq!(mic.delay_ms, 0);
+        assert_eq!(mic.input_map, InputMap::Stereo);
+        assert_eq!(mic.gain_db, 0.0);
+        assert_eq!(mic.meter_tap, MeterTap::PostEffects);
+        assert!(!mic.effects_bypassed && !mic.invert_phase && !mic.conditioning_active());
+        assert!(mic.fx_active());
+        // Every loopback keeps the latency it always had.
+        assert_eq!(cfg.send_latency_ms(1, MixId::MONITOR), 30);
+        assert_eq!(cfg.send_latency_ms(1, MixId::STREAM), 30);
+        assert_eq!(cfg.meter_gain(1), 1.0);
+
+        // Written back and read again, the new settings round-trip.
+        let mut cfg = cfg;
+        {
+            let mic = cfg.channel_mut(1).unwrap();
+            mic.delay_ms = 9000;
+            mic.input_map = InputMap::Left;
+            mic.gain_db = 40.0;
+            mic.effects_bypassed = true;
+            mic.meter_tap = MeterTap::PostFader;
+        }
+        cfg.linux_audio.loopback_latency_ms = 0;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back = serde_json::from_str::<Config>(&json).unwrap().normalized();
+        let mic = back.channel(1).unwrap();
+        assert_eq!(mic.delay_ms, MAX_DELAY_MS);
+        assert_eq!(mic.input_map, InputMap::Left);
+        assert_eq!(mic.gain_db, MAX_GAIN_DB);
+        assert!(mic.effects_bypassed && !mic.fx_active() && mic.enabled_effects().is_empty());
+        assert_eq!(mic.meter_tap, MeterTap::PostFader);
+        assert_eq!(back.linux_audio.loopback_latency_ms, MIN_LOOPBACK_LATENCY_MS);
+    }
+
+    #[test]
+    fn delay_applies_to_microphone_mixes_on_top_of_the_base_latency() {
+        let mut cfg = Config::default();
+        cfg.linux_audio.loopback_latency_ms = 40;
+        cfg.channel_mut(1).unwrap().delay_ms = 200;
+        assert_eq!(cfg.send_latency_ms(1, MixId::STREAM), 240);
+        assert_eq!(cfg.send_latency_ms(1, MixId::MONITOR), 40);
+        assert_eq!(cfg.send_latency_ms(2, MixId::STREAM), 40);
+        cfg.channel_mut(1).unwrap().delay_output_mixes = true;
+        assert_eq!(cfg.send_latency_ms(1, MixId::MONITOR), 240);
+        // Low-latency monitoring only lowers the path to hardware outputs.
+        cfg.channel_mut(1).unwrap().delay_output_mixes = false;
+        cfg.linux_audio.low_latency_monitoring = true;
+        assert_eq!(cfg.send_latency_ms(1, MixId::MONITOR), LOW_LATENCY_MS);
+        assert_eq!(cfg.send_latency_ms(1, MixId::STREAM), 240);
+        cfg.linux_audio.loopback_latency_ms = 5;
+        assert_eq!(cfg.linux_audio.monitoring_latency_ms(), 5);
+    }
+
+    #[test]
+    fn lane_gains_combine_gain_balance_and_polarity() {
+        let mut ch = ChannelConfig::default();
+        assert_eq!(ch.lane_gains(), [1.0, 1.0]);
+        ch.balance = 0.5;
+        assert_eq!(ch.lane_gains(), [0.5, 1.0]);
+        ch.balance = -1.0;
+        assert_eq!(ch.lane_gains(), [1.0, 0.0]);
+        ch.balance = 0.0;
+        ch.gain_db = 20.0;
+        ch.invert_phase = true;
+        let [l, r] = ch.lane_gains();
+        assert!((l + 10.0).abs() < 1e-9 && (r + 10.0).abs() < 1e-9);
+        assert!(ch.conditioning_active());
+
+        let mut cfg = Config::default();
+        cfg.channel_mut(1).unwrap().meter_tap = MeterTap::PostFader;
+        cfg.channel_mut(1).unwrap().send_mut(MixId::MONITOR).volume = 0.5;
+        assert_eq!(cfg.meter_gain(1), 0.125);
+        cfg.channel_mut(1).unwrap().send_mut(MixId::MONITOR).muted = true;
+        assert_eq!(cfg.meter_gain(1), 0.0);
     }
 
     #[test]

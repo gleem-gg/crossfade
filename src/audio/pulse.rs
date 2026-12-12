@@ -35,7 +35,7 @@ use pulse::stream::{FlagSet as StreamFlagSet, PeekResult, Stream};
 use pulse::volume::{ChannelVolumes, Volume};
 
 use super::{is_elgato_wave, is_wave_xlr, AudioEvent, LevelTarget, MixId, SinkEntry, SourceEntry};
-use crate::config::{self, Assignment, Config, MixConfig, MixKind};
+use crate::config::{self, Assignment, Config, InputMap, MeterTap, MixConfig, MixKind};
 use crate::fx::{self, FxEvent, FxManager};
 use crate::lv2;
 
@@ -44,7 +44,6 @@ const OWN_PREFIX: &str = "Crossfade_";
 /// so leftovers from a crashed pre-0.8 session can't linger. Remove after a
 /// transition release or two.
 const LEGACY_PREFIX: &str = "OpenWave_";
-const LOOPBACK_ARGS: &str = "latency_msec=30";
 const INVALID_INDEX: u32 = u32::MAX;
 
 pub fn channel_sink_name(id: u64) -> String {
@@ -103,9 +102,11 @@ fn sanitize_desc(s: &str) -> String {
 /// `media.name` and opts out of session-manager volume/target restoring —
 /// otherwise WirePlumber "restores" our loopbacks and meters onto whatever
 /// sink/source a same-named stream used in an earlier session.
-fn loopback_args(source: &str, sink: &str, tag: &str) -> String {
+/// `latency_ms` is the loopback's fixed end-to-end latency (PipeWire
+/// buffers up to it), which also carries a channel's lip-sync delay.
+fn loopback_args(source: &str, sink: &str, tag: &str, latency_ms: u32) -> String {
     format!(
-        "source=\"{source}\" sink=\"{sink}\" {LOOPBACK_ARGS} \
+        "source=\"{source}\" sink=\"{sink}\" latency_msec={latency_ms} \
          sink_input_properties='media.name=\"{tag} out\" state.restore-props=false state.restore-target=false' \
          source_output_properties='media.name=\"{tag} in\" state.restore-props=false state.restore-target=false'"
     )
@@ -160,6 +161,12 @@ struct Loopback {
     target: String,
     /// Source the capture side must stay attached to (empty = not enforced).
     source_target: String,
+    /// Latency (ms) the module was loaded with; a mismatch with the config
+    /// means it must be reloaded (see `reconcile_latency`).
+    latency: u32,
+    /// Token of the load request that owns this entry: a module-load
+    /// callback carrying another token lost the race and unloads itself.
+    request: u64,
 }
 
 /// Wiring deferred until the channel's FX bridge nodes show up on the
@@ -192,6 +199,15 @@ struct ChannelRuntime {
     wired_source: Option<String>,
     /// One send per mix.
     sends: BTreeMap<MixId, Loopback>,
+    /// Input mapping of the conditioning stage in the running filter chain
+    /// (`None` = the channel is wired without a chain): while it matches
+    /// the config, gain/balance/polarity changes are applied live.
+    cond_map: Option<InputMap>,
+    /// What the channel meter can tap once wired: the raw input, and the
+    /// signal after conditioning and effects (the chain's output, or the
+    /// input again when there is no chain).
+    meter_input: Option<String>,
+    meter_post: Option<String>,
 }
 
 /// Server state of one mix bus.
@@ -209,6 +225,8 @@ struct MixRuntime {
     out: Loopback,
     out_generation: u64,
     out_pending: bool,
+    /// Latency (ms) the device loopback was requested with.
+    out_latency: u32,
 }
 
 #[derive(Default)]
@@ -240,6 +258,8 @@ struct Inner {
     outputs_deferred: bool,
     peaks: HashMap<LevelTarget, Rc<RefCell<Stream>>>,
     refresh_queued: bool,
+    /// Last loopback load-request token handed out (see `Loopback::request`).
+    last_request: u64,
 }
 
 #[derive(Clone)]
@@ -384,6 +404,25 @@ impl PulseManager {
     /// interrupts audio elsewhere.
     pub fn apply_mixes(&self) {
         Self::reconcile_mixes(&self.inner);
+    }
+
+    /// Reload every loopback whose latency no longer matches the config:
+    /// after the base latency, low-latency monitoring or a channel's
+    /// lip-sync delay changed. Only the affected loopbacks are touched.
+    pub fn apply_latency(&self) {
+        Self::reconcile_latency(&self.inner);
+    }
+
+    /// Apply a channel's input conditioning (mapping, gain, balance,
+    /// polarity): live on its running filter chain when the chain already
+    /// has the right input mapping, otherwise by rewiring the channel.
+    pub fn apply_conditioning(&self, id: u64) {
+        Self::apply_conditioning_inner(&self.inner, id);
+    }
+
+    /// Point a channel's meter at its configured tap.
+    pub fn apply_meter_tap(&self, id: u64) {
+        Self::wire_meter(&self.inner, id);
     }
 
     /// Route a hardware-output mix to its configured (or the default) sink.
@@ -998,7 +1037,165 @@ impl PulseManager {
                 }
             }
         }
+        // A mix that switched between microphone and hardware output
+        // changes which latency (and lip-sync delay) its sends need.
+        Self::reconcile_latency(rc);
         Self::schedule_refresh(rc);
+    }
+
+    /// Hand out a fresh loopback load-request token.
+    fn next_request(rc: &Rc<RefCell<Inner>>) -> u64 {
+        let mut inner = rc.borrow_mut();
+        inner.last_request += 1;
+        inner.last_request
+    }
+
+    /// See `apply_latency`. Sends and FX input loopbacks are reloaded in
+    /// place (the channel's sink, FX chain and other sends stay up). Device
+    /// loopbacks go through the same bounce as a capture device appearing:
+    /// torn down and recreated once the capture side runs again, so a
+    /// Wave XLR never sees its playback stream open first.
+    fn reconcile_latency(rc: &Rc<RefCell<Inner>>) {
+        struct Reload {
+            id: u64,
+            generation: u64,
+            /// (mix, source) of each send to recreate.
+            sends: Vec<(MixId, String)>,
+            /// (source, sink) of the FX input loopback.
+            input: Option<(String, String)>,
+        }
+        let (reloads, outputs, unload) = {
+            let mut inner = rc.borrow_mut();
+            if !inner.ready || inner.shutting_down {
+                return;
+            }
+            let config = inner.config.clone();
+            let cfg = config.borrow();
+            let monitoring = cfg.linux_audio.monitoring_latency_ms();
+            let mut unload = Vec::new();
+            let mut reloads = Vec::new();
+            for (&id, rt) in &mut inner.channels {
+                let mut r = Reload {
+                    id,
+                    generation: rt.generation,
+                    sends: Vec::new(),
+                    input: None,
+                };
+                for (&mix, l) in &mut rt.sends {
+                    // Empty target: never requested (parked channel).
+                    if l.target.is_empty() || l.latency == cfg.send_latency_ms(id, mix) {
+                        continue;
+                    }
+                    unload.extend(l.module.take());
+                    r.sends.push((mix, l.source_target.clone()));
+                }
+                let il = &mut rt.input_loop;
+                if !il.target.is_empty() && il.latency != monitoring {
+                    unload.extend(il.module.take());
+                    r.input = Some((il.source_target.clone(), il.target.clone()));
+                }
+                if !r.sends.is_empty() || r.input.is_some() {
+                    reloads.push(r);
+                }
+            }
+            let outputs: Vec<MixId> = inner
+                .mixes
+                .iter()
+                .filter(|(_, rt)| {
+                    (rt.out.module.is_some() || rt.out_pending) && rt.out_latency != monitoring
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            drop(cfg);
+            for m in &unload {
+                inner.owned_modules.remove(m);
+            }
+            (reloads, outputs, unload)
+        };
+        if let Some(mut intro) = Self::introspect(rc) {
+            for m in unload {
+                let _ = intro.unload_module(m, |_| {});
+            }
+        }
+        Self::bounce_outputs(rc, &outputs);
+        for r in reloads {
+            if let Some((source, sink)) = r.input {
+                Self::create_input_loopback(rc, r.id, r.generation, &source, &sink);
+            }
+            for (mix, source) in r.sends {
+                Self::create_send(rc, r.id, r.generation, &source, mix);
+            }
+        }
+        Self::schedule_refresh(rc);
+    }
+
+    /// See `apply_conditioning`.
+    fn apply_conditioning_inner(rc: &Rc<RefCell<Inner>>, id: u64) {
+        let live = {
+            let inner = rc.borrow();
+            let cfg = inner.config.borrow();
+            let (Some(c), Some(rt)) = (cfg.channel(id), inner.channels.get(&id)) else {
+                return;
+            };
+            if rt.pending_wire.is_none()
+                && rt.cond_map == Some(c.input_map)
+                && inner.fx.chain_running(id)
+            {
+                Some(fx::conditioning_params(c))
+            } else if rt.cond_map.is_some() || c.conditioning_active() {
+                // The chain must be (re)built with another mapping, or
+                // spawned in the first place.
+                None
+            } else {
+                // No chain, and none needed.
+                return;
+            }
+        };
+        match live {
+            Some(params) => rc.borrow().fx.set_params(id, &params),
+            None => Self::rebuild_channel_inner(rc, id),
+        }
+    }
+
+    /// Record what a freshly wired channel's meter can tap, then attach it.
+    fn set_meter_sources(
+        rc: &Rc<RefCell<Inner>>,
+        id: u64,
+        generation_id: u64,
+        input: &str,
+        post: &str,
+    ) {
+        {
+            let mut inner = rc.borrow_mut();
+            let Some(rt) = inner.channels.get_mut(&id).filter(|rt| rt.generation == generation_id)
+            else {
+                return;
+            };
+            rt.meter_input = Some(input.to_string());
+            rt.meter_post = Some(post.to_string());
+        }
+        Self::wire_meter(rc, id);
+    }
+
+    /// (Re)attach a channel's meter to the tap its config asks for. The
+    /// post-fader tap meters the post-effects signal; the peak callback
+    /// scales it by the Monitor send's gain.
+    fn wire_meter(rc: &Rc<RefCell<Inner>>, id: u64) {
+        let source = {
+            let inner = rc.borrow();
+            let tap = inner.config.borrow().channel(id).map(|c| c.meter_tap);
+            let Some(rt) = inner.channels.get(&id) else {
+                return;
+            };
+            match tap {
+                Some(MeterTap::Input) => rt.meter_input.clone(),
+                Some(MeterTap::PostEffects | MeterTap::PostFader) => rt.meter_post.clone(),
+                None => None,
+            }
+        };
+        if let Some(source) = source {
+            Self::create_peak(rc, LevelTarget::Channel(id), &source);
+        }
     }
 
     /// A mix created at runtime got its bus: add its output stage, meter
@@ -1482,35 +1679,43 @@ impl PulseManager {
         if ready_ids.is_empty() {
             return;
         }
-        if !bounce.is_empty() {
-            let old: Vec<u32> = {
-                let mut inner = rc.borrow_mut();
-                inner.outputs_deferred = true;
-                let mut old = Vec::new();
-                for mix in bounce {
-                    let Some(rt) = inner.mixes.get_mut(&mix) else {
-                        continue;
-                    };
-                    rt.out_generation += 1;
-                    rt.out_pending = false;
-                    old.extend(rt.out.module.take());
-                    rt.out.sink_input = None;
-                    rt.out.source_output = None;
-                }
-                for m in &old {
-                    inner.owned_modules.remove(m);
-                }
-                old
-            };
-            Self::outputs_defer_timeout(rc);
-            if let Some(mut intro) = Self::introspect(rc) {
-                for m in old {
-                    let _ = intro.unload_module(m, |_| {});
-                }
-            }
-        }
+        Self::bounce_outputs(rc, &bounce);
         for id in ready_ids {
             Self::rebuild_channel_inner(rc, id);
+        }
+    }
+
+    /// Tear down the device loopbacks of these hardware-output mixes and
+    /// defer them until the capture loopbacks run again (capture-before-
+    /// playback, see `outputs_deferred`); finish_refresh recreates them.
+    fn bounce_outputs(rc: &Rc<RefCell<Inner>>, mixes: &[MixId]) {
+        if mixes.is_empty() {
+            return;
+        }
+        let old: Vec<u32> = {
+            let mut inner = rc.borrow_mut();
+            inner.outputs_deferred = true;
+            let mut old = Vec::new();
+            for mix in mixes {
+                let Some(rt) = inner.mixes.get_mut(mix) else {
+                    continue;
+                };
+                rt.out_generation += 1;
+                rt.out_pending = false;
+                old.extend(rt.out.module.take());
+                rt.out.sink_input = None;
+                rt.out.source_output = None;
+            }
+            for m in &old {
+                inner.owned_modules.remove(m);
+            }
+            old
+        };
+        Self::outputs_defer_timeout(rc);
+        if let Some(mut intro) = Self::introspect(rc) {
+            for m in old {
+                let _ = intro.unload_module(m, |_| {});
+            }
         }
     }
 
@@ -1848,6 +2053,9 @@ impl PulseManager {
             rt.pending_wire = None;
             rt.pending_source = None;
             rt.wired_source = None;
+            rt.cond_map = None;
+            rt.meter_input = None;
+            rt.meter_post = None;
             let mut to_unload: Vec<u32> = rt.sends.values().filter_map(|l| l.module).collect();
             rt.sends.clear();
             if let Some(m) = rt.input_loop.module.take() {
@@ -2018,7 +2226,7 @@ impl PulseManager {
                 inner.fx.kill_vst(id);
             }
             Self::create_channel_loopbacks(rc, id, generation_id, source);
-            Self::create_peak(rc, LevelTarget::Channel(id), source);
+            Self::set_meter_sources(rc, id, generation_id, source, source);
             return;
         };
         let use_vst = {
@@ -2033,6 +2241,8 @@ impl PulseManager {
                     source: source.to_string(),
                     use_vst,
                 });
+                // Every chain starts with the conditioning stage.
+                rt.cond_map = Some(channel_cfg.input_map);
             }
             use_vst
         };
@@ -2151,8 +2361,11 @@ impl PulseManager {
                 rt.pending_wire = None;
             }
             if r.direct {
+                if let Some(rt) = rc.borrow_mut().channels.get_mut(&r.id) {
+                    rt.cond_map = None;
+                }
                 Self::create_channel_loopbacks(rc, r.id, r.generation, &r.source);
-                Self::create_peak(rc, LevelTarget::Channel(r.id), &r.source);
+                Self::set_meter_sources(rc, r.id, r.generation, &r.source, &r.source);
                 continue;
             }
             let bridge_in = if r.use_vst {
@@ -2163,7 +2376,7 @@ impl PulseManager {
             let post = fx::chain_source_name(r.id);
             Self::create_input_loopback(rc, r.id, r.generation, &r.source, &bridge_in);
             Self::create_channel_loopbacks(rc, r.id, r.generation, &post);
-            Self::create_peak(rc, LevelTarget::Channel(r.id), &post);
+            Self::set_meter_sources(rc, r.id, r.generation, &r.source, &post);
             if r.use_vst {
                 rc.borrow_mut().fx.start_vst_links(r.id);
             }
@@ -2182,9 +2395,22 @@ impl PulseManager {
             return;
         };
         let tag = format!("Crossfade ch{id} fx-in");
-        let args = loopback_args(source, sink, &tag);
-        let sink = sink.to_string();
-        let source = source.to_string();
+        // On the way to every mix, hardware outputs included: it runs at
+        // the monitoring latency.
+        let latency = rc.borrow().config.borrow().linux_audio.monitoring_latency_ms();
+        let args = loopback_args(source, sink, &tag, latency);
+        // Registered right away (like a send) so a reload can find and
+        // supersede a load still in flight.
+        let request = Self::next_request(rc);
+        if let Some(rt) = rc.borrow_mut().channels.get_mut(&id) {
+            rt.input_loop = Loopback {
+                target: sink.to_string(),
+                source_target: source.to_string(),
+                latency,
+                request,
+                ..Loopback::default()
+            };
+        }
         let weak = Rc::downgrade(rc);
         let _ = intro.load_module("module-loopback", &args, move |idx| {
             let Some(rc) = weak.upgrade() else {
@@ -2198,7 +2424,9 @@ impl PulseManager {
                 inner
                     .channels
                     .get(&id)
-                    .is_none_or(|rt| rt.generation != generation_id)
+                    .is_none_or(|rt| {
+                        rt.generation != generation_id || rt.input_loop.request != request
+                    })
                     || inner.shutting_down
             };
             if stale {
@@ -2211,12 +2439,7 @@ impl PulseManager {
                 let mut inner = rc.borrow_mut();
                 inner.owned_modules.insert(idx);
                 if let Some(rt) = inner.channels.get_mut(&id) {
-                    rt.input_loop = Loopback {
-                        module: Some(idx),
-                        target: sink.clone(),
-                        source_target: source.clone(),
-                        ..Loopback::default()
-                    };
+                    rt.input_loop.module = Some(idx);
                 }
             }
             Self::apply_new_loopback(&rc, LoopbackRef::Input(id), idx);
@@ -2259,14 +2482,36 @@ impl PulseManager {
         };
         let sink = bus_sink_name(mix);
         let tag = format!("Crossfade ch{id} {}", mix_tag(mix));
-        let args = loopback_args(source, &sink, &tag);
+        let latency = rc.borrow().config.borrow().send_latency_ms(id, mix);
+        let args = loopback_args(source, &sink, &tag, latency);
         // Mark the load as in flight (a non-empty target with no module):
         // mix_bus_ready uses this to avoid double-creating a send whose
-        // module callback has not landed yet.
-        if let Some(rt) = rc.borrow_mut().channels.get_mut(&id) {
-            rt.sends.entry(mix).or_default().target = sink.clone();
+        // module callback has not landed yet. A send reloaded meanwhile
+        // (new latency) replaces the entry and with it the request token.
+        let request = Self::next_request(rc);
+        let replaced = {
+            let mut inner = rc.borrow_mut();
+            let old = inner.channels.get_mut(&id).and_then(|rt| {
+                rt.sends.insert(
+                    mix,
+                    Loopback {
+                        target: sink.clone(),
+                        source_target: source.to_string(),
+                        latency,
+                        request,
+                        ..Loopback::default()
+                    },
+                )
+            });
+            let module = old.and_then(|l| l.module);
+            if let Some(m) = module {
+                inner.owned_modules.remove(&m);
+            }
+            module
+        };
+        if let Some(m) = replaced {
+            let _ = intro.unload_module(m, |_| {});
         }
-        let source = source.to_string();
         let weak = Rc::downgrade(rc);
         let _ = intro.load_module("module-loopback", &args, move |idx| {
             let Some(rc) = weak.upgrade() else {
@@ -2285,6 +2530,9 @@ impl PulseManager {
                     // The mix may have been removed (and its bus unloaded)
                     // while this load was in flight.
                     || !inner.mixes.contains_key(&mix)
+                    // Or the send was reloaded with another latency.
+                    || inner.channels.get(&id).and_then(|rt| rt.sends.get(&mix))
+                        .is_none_or(|l| l.request != request)
             };
             if stale {
                 Self::unload_stale(&rc, idx);
@@ -2293,16 +2541,8 @@ impl PulseManager {
             {
                 let mut inner = rc.borrow_mut();
                 inner.owned_modules.insert(idx);
-                if let Some(rt) = inner.channels.get_mut(&id) {
-                    rt.sends.insert(
-                        mix,
-                        Loopback {
-                            module: Some(idx),
-                            target: sink.clone(),
-                            source_target: source.clone(),
-                            ..Loopback::default()
-                        },
-                    );
+                if let Some(l) = inner.channels.get_mut(&id).and_then(|rt| rt.sends.get_mut(&mix)) {
+                    l.module = Some(idx);
                 }
             }
             Self::apply_new_loopback(&rc, LoopbackRef::Send(id, mix), idx);
@@ -2367,7 +2607,11 @@ impl PulseManager {
             rt.out_pending = true;
         }
         let tag = format!("Crossfade {}-out", mix_tag(mix));
-        let args = loopback_args(&bus_monitor(mix), &target, &tag);
+        let latency = rc.borrow().config.borrow().linux_audio.monitoring_latency_ms();
+        if let Some(rt) = rc.borrow_mut().mixes.get_mut(&mix) {
+            rt.out_latency = latency;
+        }
+        let args = loopback_args(&bus_monitor(mix), &target, &tag, latency);
         let weak = Rc::downgrade(rc);
         let _ = intro.load_module("module-loopback", &args, move |idx| {
             let Some(rc) = weak.upgrade() else {
@@ -2572,9 +2816,20 @@ impl PulseManager {
                 }
                 if got_data
                     && let Some(rc) = weak_inner.upgrade() {
+                        // Post-fader channel meters: scale by the send.
+                        let gain = match target {
+                            LevelTarget::Channel(id) => rc
+                                .try_borrow()
+                                .ok()
+                                .and_then(|inner| {
+                                    inner.config.try_borrow().ok().map(|c| c.meter_gain(id))
+                                })
+                                .unwrap_or(1.0),
+                            LevelTarget::Mix(_) => 1.0,
+                        };
                         let levels = peaks[..n]
                             .iter()
-                            .map(|p| f64::from(p.clamp(0.0, 1.0)))
+                            .map(|p| (f64::from(*p) * gain).clamp(0.0, 1.0))
                             .collect();
                         Self::emit(&rc, AudioEvent::Level(target, levels));
                     }

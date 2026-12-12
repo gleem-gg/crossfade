@@ -8,6 +8,9 @@
 //!   (`Crossfade_Ch<id>_FX`) and a source (`Crossfade_Ch<id>_FXOut`) that the
 //!   regular loopback plumbing in `audio.rs` routes through. Control-port
 //!   changes are applied live with `pw-cli set-param <node> Props …`.
+//!   Every chain starts with the channel's input conditioning (input
+//!   mapping, gain, balance, polarity) built from builtin nodes; a channel
+//!   with conditioning but no active effects gets a chain of just that.
 //!
 //! * The VST rack: a headless helper (`data/vsthost.py`, embedded and run
 //!   with python3) hosting VST2/VST3 plugins through Carla's engine
@@ -31,7 +34,7 @@ use std::time::Instant;
 
 use gtk::{gio, glib};
 
-use crate::config::ChannelConfig;
+use crate::config::{ChannelConfig, InputMap};
 use crate::lv2::Catalog;
 
 const VSTHOST_SCRIPT: &str = include_str!("../data/vsthost.py");
@@ -345,6 +348,23 @@ impl FxManager {
         let cmd = format!(
             "pw-cli set-param {node} Props '{{ params = [ {entries}] }}'"
         );
+        let _ = glib::spawn_command_line_async(cmd);
+    }
+
+    /// Apply several (node label, control symbol, value) settings to the
+    /// live chain of a channel in one `pw-cli` call.
+    pub fn set_params(&self, channel: u64, params: &[(&str, &str, f64)]) {
+        if !self.chain_running(channel) || params.is_empty() {
+            return;
+        }
+        let node = chain_sink_name(channel);
+        let entries: String = params
+            .iter()
+            .map(|(label, symbol, value)| {
+                format!("\"{}:{}\" {:.6} ", sanitize_token(label), sanitize_token(symbol), value)
+            })
+            .collect();
+        let cmd = format!("pw-cli set-param {node} Props '{{ params = [ {entries}] }}'");
         let _ = glib::spawn_command_line_async(cmd);
     }
 
@@ -750,16 +770,76 @@ fn watch_lines(fd: i32, cancel: Rc<Cell<bool>>, on_line: impl Fn(String) + 'stat
     });
 }
 
+/// Node labels and control of the input conditioning stage every chain
+/// starts with: per lane, a polarity/balance stage and a gain stage. The
+/// gain is split across both (the builtin `linear` plugin's multiplier
+/// stops at ±10, +20 dB) as the square root of the input gain each.
+const COND_NODES: [[&str; 2]; 2] = [["cond_l", "gain_l"], ["cond_r", "gain_r"]];
+const COND_CONTROL: &str = "Mult";
+
+/// The conditioning stage's control values for a channel:
+/// (node label, control symbol, value).
+pub fn conditioning_params(cfg: &ChannelConfig) -> Vec<(&'static str, &'static str, f64)> {
+    let lanes = cfg.lane_gains();
+    let mut out = Vec::with_capacity(4);
+    for (lane, [cond, gain]) in lanes.iter().zip(COND_NODES) {
+        let g = lane.abs().sqrt();
+        out.push((cond, COND_CONTROL, if *lane < 0.0 { -g } else { g }));
+        out.push((gain, COND_CONTROL, g));
+    }
+    out
+}
+
 /// Build the `pipewire -c` configuration hosting this channel's filter
-/// chain. Returns None when the channel needs no chain at all.
+/// chain. Returns None when the channel needs no chain at all: no active
+/// effects and no input conditioning. Every chain starts with the
+/// conditioning stage (input mapping, gain, balance, polarity), so its
+/// controls can be changed live whenever a chain runs.
 pub fn chain_conf(id: u64, cfg: &ChannelConfig, catalog: Option<&Catalog>) -> Option<String> {
-    if !cfg.fx_active() {
+    if !cfg.fx_active() && !cfg.conditioning_active() {
         return None;
     }
 
-    // (declaration lines, [left in, right in], [left out, right out])
     let mut nodes = String::new();
+    // ([left in, right in], [left out, right out]) of every stage after
+    // the conditioning stage.
     let mut stages: Vec<([String; 2], [String; 2])> = Vec::new();
+
+    // ---- Conditioning: (mapping →) polarity/balance → gain, per lane ----
+    let mut links = String::new();
+    for (node, control, value) in conditioning_params(cfg) {
+        nodes.push_str(&format!(
+            "                    {{ type = builtin name = {node} label = linear control = {{ \"{control}\" = {value:.6} }} }}\n"
+        ));
+    }
+    for [cond, gain] in COND_NODES {
+        links.push_str(&format!(
+            "                    {{ output = \"{cond}:Out\" input = \"{gain}:In\" }}\n"
+        ));
+    }
+    // One input side feeding both lanes goes through a copy node whose
+    // output fans out; the other input is left unconnected.
+    let inputs = match cfg.input_map {
+        InputMap::Stereo => format!("\"{}:In\" \"{}:In\"", COND_NODES[0][0], COND_NODES[1][0]),
+        map => {
+            nodes.push_str("                    { type = builtin name = map label = copy }\n");
+            for [cond, _] in COND_NODES {
+                links.push_str(&format!(
+                    "                    {{ output = \"map:Out\" input = \"{cond}:In\" }}\n"
+                ));
+            }
+            if map == InputMap::Left {
+                "\"map:In\" null".to_string()
+            } else {
+                "null \"map:In\"".to_string()
+            }
+        }
+    };
+    stages.push((
+        [String::new(), String::new()],
+        [format!("{}:Out", COND_NODES[0][1]), format!("{}:Out", COND_NODES[1][1])],
+    ));
+
     for e in cfg.enabled_effects() {
         let Some(info) = catalog.and_then(|c| c.find(&e.uri)) else {
             // Plugin not installed (anymore): skip it, keep the chain alive.
@@ -811,20 +891,7 @@ pub fn chain_conf(id: u64, cfg: &ChannelConfig, catalog: Option<&Catalog>) -> Op
             ));
         }
     }
-    if stages.is_empty() {
-        // Carla-only (or all plugins missing): pass audio through unchanged.
-        for n in ["copy_l", "copy_r"] {
-            nodes.push_str(&format!(
-                "                    {{ type = builtin name = {n} label = copy }}\n"
-            ));
-        }
-        stages.push((
-            ["copy_l:In".to_string(), "copy_r:In".to_string()],
-            ["copy_l:Out".to_string(), "copy_r:Out".to_string()],
-        ));
-    }
 
-    let mut links = String::new();
     for w in stages.windows(2) {
         for ch in 0..2 {
             links.push_str(&format!(
@@ -833,7 +900,6 @@ pub fn chain_conf(id: u64, cfg: &ChannelConfig, catalog: Option<&Catalog>) -> Op
             ));
         }
     }
-    let first = &stages.first().unwrap().0;
     let last = &stages.last().unwrap().1;
     let sink = chain_sink_name(id);
     let source = chain_source_name(id);
@@ -867,7 +933,7 @@ context.modules = [
 {nodes}                ]
                 links = [
 {links}                ]
-                inputs  = [ "{in_l}" "{in_r}" ]
+                inputs  = [ {inputs} ]
                 outputs = [ "{out_l}" "{out_r}" ]
             }}
             audio.channels = 2
@@ -888,8 +954,6 @@ context.modules = [
     }}
 ]
 "#,
-        in_l = first[0],
-        in_r = first[1],
         out_l = last[0],
         out_r = last[1],
     ))
