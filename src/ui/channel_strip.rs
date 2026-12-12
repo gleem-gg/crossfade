@@ -317,7 +317,7 @@ impl ChannelStrip {
 
         let link = gtk::ToggleButton::builder()
             .icon_name("insert-link-symbolic")
-            .tooltip_text("Link the faders: moving one moves every mix")
+            .tooltip_text("Link the faders: moving one moves the others")
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Center)
             .build();
