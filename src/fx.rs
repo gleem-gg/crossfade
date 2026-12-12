@@ -1401,10 +1401,10 @@ mod tests {
         // Removal keeps the rest in place.
         assert_eq!(cmds(&[a.clone(), b.clone(), c.clone()], &[a.clone(), c.clone()]), ["remove 2"]);
         // Additions append; no reorder when they belong at the end.
-        assert_eq!(cmds(&[a.clone()], &[a.clone(), b.clone()]), ["add 2"]);
+        assert_eq!(cmds(std::slice::from_ref(&a), &[a.clone(), b.clone()]), ["add 2"]);
         // An addition in front needs a reorder.
         assert_eq!(
-            cmds(&[a.clone()], &[b.clone(), a.clone()]),
+            cmds(std::slice::from_ref(&a), &[b.clone(), a.clone()]),
             ["add 2", "reorder [2,1]"]
         );
         // Swapping two plugins reloads neither.
