@@ -7,6 +7,11 @@
 //! (coalesced, ~50 ms) after any mixer change; clients re-query via
 //! `GetVolumes`. `GetLevels` serves the latest meter peaks for clients that
 //! draw their own level meters; it is meant to be polled.
+//!
+//! Mixes are addressed by key: "monitor", "stream" and "vod" for the
+//! built-in mixes (as before mixes became user-defined), the decimal mix id
+//! for every other mix. `ListMixes`, `GetVolumes` and `GetLevels` report
+//! the keys.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -15,7 +20,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gio, glib};
 
-use crate::audio::{LevelTarget, Mix};
+use crate::audio::{LevelTarget, MixId};
 use crate::config::{Assignment, Config};
 
 use super::window::ControlAction;
@@ -38,6 +43,9 @@ const INTROSPECTION_XML: &str = r#"
   <interface name="gg.gleem.Crossfade.Mixer1">
     <method name="ListChannels">
       <arg type="a(tss)" name="channels" direction="out"/>
+    </method>
+    <method name="ListMixes">
+      <arg type="a(sss)" name="mixes" direction="out"/>
     </method>
     <method name="GetVolumes">
       <arg type="s" name="json" direction="out"/>
@@ -106,22 +114,12 @@ pub fn register(application: &adw::Application, deps: DbusDeps) -> Option<Rc<dyn
     }))
 }
 
-fn channel_muted(cfg: &Config, id: u64, mix: Mix) -> bool {
-    cfg.channel(id)
-        .map(|c| match mix {
-            Mix::Monitor => c.monitor_muted,
-            Mix::Stream => c.stream_muted,
-            Mix::Vod => c.vod_muted,
-        })
-        .unwrap_or(false)
+fn channel_muted(cfg: &Config, id: u64, mix: MixId) -> bool {
+    cfg.channel(id).is_some_and(|c| c.send(mix).muted)
 }
 
-fn master_muted(cfg: &Config, mix: Mix) -> bool {
-    match mix {
-        Mix::Monitor => cfg.master.monitor_muted,
-        Mix::Stream => cfg.master.stream_muted,
-        Mix::Vod => cfg.master.vod_muted,
-    }
+fn master_muted(cfg: &Config, mix: MixId) -> bool {
+    cfg.mix(mix).is_some_and(|m| m.muted)
 }
 
 /// The D-Bus name of a channel's input kind.
@@ -144,7 +142,9 @@ fn handle(
     let invalid = |invocation: gio::DBusMethodInvocation, msg: &str| {
         invocation.return_error(gio::DBusError::InvalidArgs, msg);
     };
-    let parse_mix = |key: &str| Mix::from_key(key);
+    let parse_mix = |key: &str| {
+        MixId::from_key(key).filter(|id| deps.config.borrow().mix(*id).is_some())
+    };
     match method {
         "ListChannels" => {
             let cfg = deps.config.borrow();
@@ -158,28 +158,50 @@ fn handle(
                 .collect();
             invocation.return_value(Some(&(rows,).to_variant()));
         }
+        "ListMixes" => {
+            let cfg = deps.config.borrow();
+            let rows: Vec<(String, String, String)> = cfg
+                .mixes
+                .iter()
+                .map(|m| {
+                    let kind = if m.is_output() { "output" } else { "virtual_mic" };
+                    (m.id.key(), m.name.clone(), kind.to_string())
+                })
+                .collect();
+            invocation.return_value(Some(&(rows,).to_variant()));
+        }
         "GetVolumes" => {
             let cfg = deps.config.borrow();
             let mix_state = |volume: f64, muted: bool| {
                 serde_json::json!({ "volume": volume, "muted": muted })
             };
+            // Per-mix objects keyed by mix key: channel sends and master
+            // levels keep the shape they had with the three fixed mixes.
             let json = serde_json::json!({
-                "channels": cfg.channels.iter().map(|c| serde_json::json!({
-                    "id": c.id,
-                    "name": c.name,
-                    "color": c.color,
-                    "kind": kind_name(c.assignment.as_ref()),
-                    "linked": c.linked,
-                    "monitor": mix_state(c.monitor_volume, c.monitor_muted),
-                    "stream": mix_state(c.stream_volume, c.stream_muted),
-                    "vod": mix_state(c.vod_volume, c.vod_muted),
+                "mixes": cfg.mixes.iter().map(|m| serde_json::json!({
+                    "key": m.id.key(),
+                    "name": m.name,
+                    "color": m.color,
+                    "kind": if m.is_output() { "output" } else { "virtual_mic" },
                 })).collect::<Vec<_>>(),
-                "master": {
-                    "monitor": mix_state(cfg.master.monitor_volume, cfg.master.monitor_muted),
-                    "stream": mix_state(cfg.master.stream_volume, cfg.master.stream_muted),
-                    "vod": mix_state(cfg.master.vod_volume, cfg.master.vod_muted),
-                },
-                "vod_mix_enabled": cfg.vod_mix_enabled,
+                "channels": cfg.channels.iter().map(|c| {
+                    let mut obj = serde_json::json!({
+                        "id": c.id,
+                        "name": c.name,
+                        "color": c.color,
+                        "kind": kind_name(c.assignment.as_ref()),
+                        "linked": c.linked,
+                    });
+                    for m in &cfg.mixes {
+                        let s = c.send(m.id);
+                        obj[m.id.key()] = mix_state(s.volume, s.muted);
+                    }
+                    obj
+                }).collect::<Vec<_>>(),
+                "master": cfg.mixes.iter()
+                    .map(|m| (m.id.key(), mix_state(m.volume, m.muted)))
+                    .collect::<serde_json::Map<_, _>>(),
+                "vod_mix_enabled": cfg.mix(MixId::VOD).is_some(),
                 "active_midi_profile": cfg.midi.active_profile,
             });
             invocation.return_value(Some(&(json.to_string(),).to_variant()));
@@ -193,17 +215,12 @@ fn handle(
                 .iter()
                 .map(|c| (c.id.to_string(), get(LevelTarget::Channel(c.id)).into()))
                 .collect();
-            let vod = if cfg.vod_mix_enabled {
-                get(LevelTarget::VodMix)
-            } else {
-                Vec::new()
-            };
-            let json = serde_json::json!({
-                "channels": channels,
-                "monitor": get(LevelTarget::MonitorMix),
-                "stream": get(LevelTarget::StreamMix),
-                "vod": vod,
-            });
+            // One key per mix, as in GetVolumes; "vod" stays present (empty)
+            // without a VOD mix, as before mixes became user-defined.
+            let mut json = serde_json::json!({ "channels": channels, "vod": [] });
+            for m in &cfg.mixes {
+                json[m.id.key()] = get(LevelTarget::Mix(m.id)).into();
+            }
             invocation.return_value(Some(&(json.to_string(),).to_variant()));
         }
         "SetChannelVolume" => {
@@ -211,7 +228,7 @@ fn handle(
                 return invalid(invocation, "expected (t id, s mix, d value)");
             };
             let Some(mix) = parse_mix(&mix) else {
-                return invalid(invocation, "mix must be monitor, stream or vod");
+                return invalid(invocation, "unknown mix (see ListMixes)");
             };
             if deps.config.borrow().channel(id).is_none() {
                 return invalid(invocation, "unknown channel id");
@@ -224,7 +241,7 @@ fn handle(
                 return invalid(invocation, "expected (t id, s mix, b muted)");
             };
             let Some(mix) = parse_mix(&mix) else {
-                return invalid(invocation, "mix must be monitor, stream or vod");
+                return invalid(invocation, "unknown mix (see ListMixes)");
             };
             if deps.config.borrow().channel(id).is_none() {
                 return invalid(invocation, "unknown channel id");
@@ -241,7 +258,7 @@ fn handle(
                 return invalid(invocation, "expected (t id, s mix)");
             };
             let Some(mix) = parse_mix(&mix) else {
-                return invalid(invocation, "mix must be monitor, stream or vod");
+                return invalid(invocation, "unknown mix (see ListMixes)");
             };
             if deps.config.borrow().channel(id).is_none() {
                 return invalid(invocation, "unknown channel id");
@@ -259,7 +276,7 @@ fn handle(
                 return invalid(invocation, "expected (s mix, d value)");
             };
             let Some(mix) = parse_mix(&mix) else {
-                return invalid(invocation, "mix must be monitor, stream or vod");
+                return invalid(invocation, "unknown mix (see ListMixes)");
             };
             (deps.perform)(ControlAction::SetMasterVolume { mix, value });
             invocation.return_value(None);
@@ -269,7 +286,7 @@ fn handle(
                 return invalid(invocation, "expected (s mix, b muted)");
             };
             let Some(mix) = parse_mix(&mix) else {
-                return invalid(invocation, "mix must be monitor, stream or vod");
+                return invalid(invocation, "unknown mix (see ListMixes)");
             };
             (deps.perform)(ControlAction::SetMasterMute {
                 mix,
@@ -282,7 +299,7 @@ fn handle(
                 return invalid(invocation, "expected (s mix)");
             };
             let Some(mix) = parse_mix(&mix) else {
-                return invalid(invocation, "mix must be monitor, stream or vod");
+                return invalid(invocation, "unknown mix (see ListMixes)");
             };
             (deps.perform)(ControlAction::SetMasterMute { mix, muted: None });
             let muted = master_muted(&deps.config.borrow(), mix);

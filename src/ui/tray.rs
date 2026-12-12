@@ -19,7 +19,7 @@ use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 
-use crate::audio::Mix;
+use crate::audio::MixId;
 use crate::config::Config;
 
 use super::window::ControlAction;
@@ -168,6 +168,8 @@ struct Tray {
     label: std::cell::RefCell<String>,
     name_owned: Cell<bool>,
     watcher_present: Cell<bool>,
+    /// Mixes the mute item silenced, which unmuting restores.
+    muted_mixes: std::cell::RefCell<Vec<MixId>>,
 }
 
 /// Export the indicator; returns a refresh hook to call after mixer changes,
@@ -192,6 +194,7 @@ pub fn register(application: &adw::Application, deps: TrayDeps) -> Option<Rc<dyn
         label: std::cell::RefCell::new(String::new()),
         name_owned: Cell::new(false),
         watcher_present: Cell::new(false),
+        muted_mixes: std::cell::RefCell::new(Vec::new()),
     });
     tray.label.replace(tray.mute_label());
     tray.shown.set(Some(tray.state()));
@@ -282,7 +285,7 @@ impl Tray {
         match mic_channel(&config) {
             Some(channel) => MicState {
                 channel: Some(channel.id),
-                muted: channel.stream_muted,
+                muted: channel.send(MixId::STREAM).muted,
             },
             None => MicState {
                 channel: None,
@@ -562,26 +565,15 @@ impl Tray {
     fn activate_item(&self, id: i32) {
         match id {
             ID_MUTE => {
-                let state = self.state();
-                let Some(channel) = state.channel else {
+                let Some(channel) = self.state().channel else {
                     return;
                 };
-                let muted = !state.muted;
-                // Mute towards everyone who is listening. The monitor mix is
-                // deliberately left alone: it is the user's own headphones,
-                // and it is routinely muted there already.
-                (self.deps.perform)(ControlAction::SetChannelMute {
-                    id: channel,
-                    mix: Mix::Stream,
-                    muted: Some(muted),
-                });
-                if self.deps.config.borrow().vod_mix_enabled {
-                    (self.deps.perform)(ControlAction::SetChannelMute {
-                        id: channel,
-                        mix: Mix::Vod,
-                        muted: Some(muted),
-                    });
-                }
+                super::toggle_mic_mute(
+                    &self.deps.config,
+                    &*self.deps.perform,
+                    channel,
+                    &self.muted_mixes,
+                );
                 self.refresh();
             }
             ID_SHOW => (self.deps.present)(),

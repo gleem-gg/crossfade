@@ -3,7 +3,10 @@ pub mod dbus;
 #[cfg(target_os = "linux")]
 pub mod effects;
 pub mod input_picker;
+pub mod matrix;
 pub mod midi;
+pub mod mix_dialog;
+pub mod mix_list;
 pub mod outputs;
 pub mod setup;
 pub mod sidebar;
@@ -15,7 +18,7 @@ pub mod tray;
 pub mod wave_xlr;
 pub mod window;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -42,6 +45,104 @@ const CSS: &str = r#"
     color: #e01b24;
     background-color: alpha(#e01b24, 0.12);
 }
+/* Advanced view: the strip's "other mixes" send rows. */
+.channel-strip .send-row {
+    padding: 2px 4px;
+    min-height: 0;
+}
+.channel-strip levelbar.send-bar block {
+    min-height: 4px;
+}
+.channel-strip .send-value {
+    font-feature-settings: "tnum";
+}
+.channel-strip .focus-value {
+    font-feature-settings: "tnum";
+    font-weight: bold;
+}
+/* Mix list (Advanced view). */
+.mix-list row {
+    padding: 6px 4px;
+}
+/* "Add …" placeholders (Add Channel card, Add Mix): a dashed outline. */
+button.dashed-add,
+menubutton.dashed-add > button {
+    background: none;
+    border: 1px dashed alpha(currentColor, 0.35);
+    border-radius: 12px;
+    box-shadow: none;
+}
+button.dashed-add:hover,
+menubutton.dashed-add > button:hover {
+    background-color: alpha(currentColor, 0.05);
+}
+.mix-hint {
+    padding: 12px;
+}
+.mix-swatch {
+    padding: 2px;
+    min-width: 0;
+    min-height: 0;
+}
+.mix-swatch:checked {
+    background: none;
+}
+.mix-badge {
+    border-radius: 9999px;
+    min-width: 32px;
+    min-height: 32px;
+}
+.mix-tag {
+    font-size: smaller;
+    font-weight: bold;
+    padding: 0 6px;
+    border-radius: 9999px;
+    background-color: alpha(currentColor, 0.1);
+}
+.mix-header {
+    padding: 12px 18px;
+}
+/* Matrix mode: the "Routing" title sits on the page, not in a card. */
+.mix-header.routing {
+    padding: 6px 0;
+}
+.matrix-card {
+    padding: 12px;
+}
+.mix-header .mix-accent {
+    min-width: 4px;
+    border-radius: 2px;
+}
+/* Routing matrix. */
+.matrix-cell {
+    padding: 6px 10px;
+    border-radius: 9px;
+    min-width: 170px;
+}
+.matrix-cell.muted {
+    background-color: transparent;
+    outline: 1px dashed alpha(currentColor, 0.25);
+    outline-offset: -1px;
+}
+.matrix-cell.muted scale {
+    filter: grayscale(1);
+    opacity: 0.6;
+}
+.matrix-head {
+    padding: 8px 10px;
+    border-radius: 9px;
+    border-top: 3px solid transparent;
+    background-color: alpha(currentColor, 0.05);
+}
+.matrix-row-head {
+    padding: 6px 10px;
+    border-radius: 9px;
+    background-color: alpha(currentColor, 0.05);
+}
+.matrix-row-head .color-bar {
+    min-width: 4px;
+    border-radius: 2px;
+}
 "#;
 
 pub fn load_css() {
@@ -57,6 +158,131 @@ pub fn load_css() {
         // main) resolvable by name like theme icons.
         gtk::IconTheme::for_display(&display)
             .add_resource_path("/gg/gleem/Crossfade/icons");
+    }
+}
+
+thread_local! {
+    static MIX_CSS: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
+}
+
+/// (Re)generate the per-mix color classes (`mix-<id>`): fader highlights,
+/// send bars, badges, matrix cells and headers take the mix's accent color.
+/// Called whenever mixes are added, removed or recolored.
+pub fn update_mix_css(config: &crate::config::Config) {
+    let mut css = String::new();
+    for m in &config.mixes {
+        let Some((r, g, b)) = m.color_rgb() else {
+            continue;
+        };
+        let c = format!("rgb({r},{g},{b})");
+        let n = m.id.0;
+        css.push_str(&format!(
+            "scale.mix-{n} highlight {{ background-color: {c}; }}\n\
+             levelbar.mix-{n} block.filled {{ background-color: {c}; }}\n\
+             .mix-badge.mix-{n} {{ background-color: alpha({c}, 0.2); color: {c}; }}\n\
+             .mix-accent.mix-{n} {{ background-color: {c}; }}\n\
+             .matrix-head.mix-{n} {{ border-top-color: {c}; }}\n\
+             .matrix-cell.mix-{n} {{ background-color: alpha({c}, 0.14); }}\n\
+             .matrix-cell.mix-{n}.muted {{ background-color: transparent; }}\n"
+        ));
+    }
+    MIX_CSS.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let provider = cell.get_or_insert_with(|| {
+            let provider = gtk::CssProvider::new();
+            if let Some(display) = gdk::Display::default() {
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &provider,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+                );
+            }
+            provider
+        });
+        provider.load_from_string(&css);
+    });
+}
+
+/// Symbolic icon standing for a mix: what it is for at a glance.
+pub fn mix_icon(mix: &crate::config::MixConfig) -> &'static str {
+    use crate::audio::MixId;
+    match mix.id {
+        MixId::MONITOR => "audio-headphones-symbolic",
+        MixId::STREAM => "audio-input-microphone-symbolic",
+        MixId::VOD if !mix.is_output() => "camera-video-symbolic",
+        _ if mix.is_output() => "audio-speakers-symbolic",
+        _ => "audio-input-microphone-symbolic",
+    }
+}
+
+/// Icon of a mix's mute buttons: the Stream mix keeps its "on air" record
+/// dot, every other mix its own icon.
+pub fn mix_mute_icon(mix: &crate::config::MixConfig) -> &'static str {
+    if mix.id == crate::audio::MixId::STREAM {
+        "media-record-symbolic"
+    } else {
+        mix_icon(mix)
+    }
+}
+
+/// CSS class carrying a mix's accent color (see `update_mix_css`).
+pub fn mix_class(mix: crate::audio::MixId) -> String {
+    format!("mix-{}", mix.0)
+}
+
+/// The tray's microphone mute (the menu item toggles on the Stream mix's
+/// state). Muting silences the microphone channel in every microphone mix
+/// it is live in — towards everyone listening — and remembers those mixes
+/// in `muted_here`; unmuting brings back only those (and always the Stream
+/// mix), so a mix where the user keeps the microphone muted on purpose
+/// stays muted. Hardware outputs are left alone: the monitor is the user's
+/// own headphones, and the mic is routinely muted there already.
+pub fn toggle_mic_mute(
+    config: &RefCell<crate::config::Config>,
+    perform: &dyn Fn(window::ControlAction),
+    channel: u64,
+    muted_here: &RefCell<Vec<crate::audio::MixId>>,
+) {
+    use crate::audio::MixId;
+    let (muting, live) = {
+        let cfg = config.borrow();
+        let Some(ch) = cfg.channel(channel) else {
+            return;
+        };
+        let live: Vec<MixId> = cfg
+            .mixes
+            .iter()
+            .filter(|m| !m.is_output() && !ch.send(m.id).muted)
+            .map(|m| m.id)
+            .collect();
+        (!ch.send(MixId::STREAM).muted, live)
+    };
+    let mixes = if muting {
+        muted_here.replace(live.clone());
+        live
+    } else {
+        let mut mixes = muted_here.take();
+        if !mixes.contains(&MixId::STREAM) {
+            mixes.push(MixId::STREAM);
+        }
+        mixes
+    };
+    for mix in mixes {
+        perform(window::ControlAction::SetChannelMute {
+            id: channel,
+            mix,
+            muted: Some(muting),
+        });
+    }
+}
+
+/// A send/master level as shown next to faders: "75 %"-style percent, or
+/// "Off" while muted.
+pub fn level_text(volume: f64, muted: bool) -> String {
+    if muted {
+        "Off".to_string()
+    } else {
+        format!("{}%", (volume * 100.0).round() as i64)
     }
 }
 
@@ -187,27 +413,45 @@ pub struct MeterPair {
     pub root: gtk::Box,
     left: Meter,
     right: Meter,
+    /// Always show both bars (mix buses are stereo), so the meter never
+    /// changes height and shifts the layout around it.
+    always_stereo: bool,
 }
 
 impl MeterPair {
     /// Feed measured peaks: one value for mono, two for stereo.
     pub fn set_levels(&self, values: &[f64]) {
-        let stereo = values.len() >= 2;
+        let stereo = self.always_stereo || values.len() >= 2;
         self.right.widget.set_visible(stereo);
         self.left.set_value(values.first().copied().unwrap_or(0.0));
-        self.right.set_value(if stereo { values[1] } else { 0.0 });
+        self.right.set_value(values.get(1).copied().filter(|_| stereo).unwrap_or(0.0));
     }
 }
 
-/// A stereo (left/right) audio level meter, dBFS-scaled like `meter_bar`.
+/// A stereo (left/right) audio level meter, dBFS-scaled like `meter_bar`,
+/// for a channel: it shows one bar while the source is mono.
 pub fn meter_pair() -> MeterPair {
+    new_meter_pair(false)
+}
+
+/// A mix bus's level meter: always two bars.
+pub fn bus_meter() -> MeterPair {
+    new_meter_pair(true)
+}
+
+fn new_meter_pair(always_stereo: bool) -> MeterPair {
     let left = meter_bar();
     let right = meter_bar();
-    right.widget.set_visible(false);
+    right.widget.set_visible(always_stereo);
     let root = gtk::Box::new(gtk::Orientation::Vertical, 2);
     root.append(&left.widget);
     root.append(&right.widget);
-    MeterPair { root, left, right }
+    MeterPair {
+        root,
+        left,
+        right,
+        always_stereo,
+    }
 }
 
 /// A horizontal audio level meter carrying a fixed green → yellow → red

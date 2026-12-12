@@ -6,20 +6,24 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use gtk::{gio, glib};
 
-use crate::audio::{AudioEvent, LevelTarget, Mix, AudioManager, SourceEntry};
+use crate::audio::{AudioEvent, AudioManager, LevelTarget, MixId, SourceEntry};
 use crate::config::{
-    self, Assignment, Config, MAX_CHANNELS, MidiBinding, MidiKind, MidiSource, MidiTarget,
+    self, Assignment, ChannelConfig, Config, MAX_CHANNELS, MidiBinding, MidiKind, MidiSource,
+    MidiTarget, MixConfig, MixKind,
 };
 use crate::midi::{MidiEvent, MidiManager};
 
-use super::channel_strip::ChannelStrip;
+use super::channel_strip::{ChannelStrip, StripLayout};
 use super::dbus;
 #[cfg(target_os = "linux")]
 use super::effects::{self, EffectsDeps};
 use super::heading_label;
 use super::input_picker::InputOptions;
+use super::matrix::Matrix;
 use super::midi as midi_ui;
-use super::outputs::OutputsPanel;
+use super::mix_dialog::{self, MixDialogDeps, MixRequest};
+use super::mix_list::{self, MixHeader, MixList};
+use super::outputs::{OutputsPanel, SinkItems};
 use super::setup;
 use super::sidebar::Sidebar;
 use super::tray;
@@ -57,6 +61,25 @@ struct App {
     add_menu: gio::Menu,
     outputs: OutputsPanel,
     sidebar: Sidebar,
+    /// Advanced view: the mixes pane, the focused-mix header and the
+    /// routing matrix.
+    mix_list: MixList,
+    mix_header: MixHeader,
+    matrix: Matrix,
+    /// Simple / Advanced switch in the header bar.
+    view_toggle: adw::ToggleGroup,
+    /// Widgets only Simple view shows (section headings, outputs panel).
+    simple_only: Vec<gtk::Widget>,
+    /// Strips or matrix.
+    content: gtk::Stack,
+    strips_scroller: gtk::ScrolledWindow,
+    /// Advanced view's mixes sidebar and its toggle (Matrix mode).
+    mix_split: adw::OverlaySplitView,
+    mix_sidebar_toggle: gtk::ToggleButton,
+    /// The devices panel beside everything else.
+    split: adw::OverlaySplitView,
+    /// Output devices on the server, for the mix dialog.
+    sink_items: RefCell<SinkItems>,
     stack: gtk::Stack,
     error_page: adw::StatusPage,
     save_pending: Cell<bool>,
@@ -102,14 +125,15 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
     let manager = AudioManager::new(config.clone());
     let outputs = OutputsPanel::new();
     let sidebar = Sidebar::new();
-
-    outputs.load_config(&config.borrow().master);
-    outputs.set_vod_visible(config.borrow().vod_mix_enabled);
+    let mix_list = MixList::new();
+    let mix_header = MixHeader::new();
 
     // ---- Mixer page ----------------------------------------------------------
     // Strips keep a fixed width; the row scrolls instead of stretching.
     let strips_box = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     strips_box.set_halign(gtk::Align::Start);
+    // Simple view never scrolls vertically, so the window keeps room for
+    // whole strips; Advanced view's send lists can (see `apply_view`).
     let strips_scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Automatic)
         .vscrollbar_policy(gtk::PolicyType::Never)
@@ -132,12 +156,21 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
         .tooltip_text("Add a channel")
         .width_request(super::channel_strip::STRIP_WIDTH)
         .build();
-    add_button.add_css_class("card");
-    add_button.add_css_class("flat");
+    add_button.add_css_class("dashed-add");
 
     let strip_size_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
     strip_size_group.add_widget(&add_button);
 
+    let matrix = Matrix::new(&add_menu);
+    let content = gtk::Stack::builder()
+        .transition_type(gtk::StackTransitionType::Crossfade)
+        .vexpand(true)
+        .build();
+    content.add_named(&strips_scroller, Some("strips"));
+    content.add_named(&matrix.root, Some("matrix"));
+
+    let inputs_heading = heading_label("Inputs");
+    let outputs_heading = heading_label("Outputs");
     let mixer = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(12)
@@ -145,10 +178,12 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
         .margin_bottom(16)
         .margin_start(16)
         .margin_end(16)
+        .hexpand(true)
         .build();
-    mixer.append(&heading_label("Inputs"));
-    mixer.append(&strips_scroller);
-    mixer.append(&heading_label("Outputs"));
+    mixer.append(&mix_header.root);
+    mixer.append(&inputs_heading);
+    mixer.append(&content);
+    mixer.append(&outputs_heading);
     mixer.append(&outputs.root);
 
     // Threshold = maximum: use the full window width up to the cap; without
@@ -156,8 +191,10 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
     let clamp = adw::Clamp::builder()
         .maximum_size(1600)
         .tightening_threshold(1600)
+        .hexpand(true)
         .child(&mixer)
         .build();
+    let mixer_page = clamp;
 
     // ---- Status pages ----------------------------------------------------------
     let spinner = adw::Spinner::new();
@@ -186,19 +223,37 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
         .build();
     stack.add_named(&connecting_page, Some("connecting"));
     stack.add_named(&error_page, Some("error"));
-    stack.add_named(&clamp, Some("mixer"));
+    stack.add_named(&mixer_page, Some("mixer"));
 
     // ---- Window chrome ----------------------------------------------------------
-    let header = adw::HeaderBar::builder()
-        .title_widget(&adw::WindowTitle::new("Gleem Crossfade", "Dual-Mix Audio Router"))
-        .build();
+    let view_toggle = adw::ToggleGroup::new();
+    view_toggle.add(
+        adw::Toggle::builder()
+            .name("simple")
+            .label("Simple")
+            .tooltip("Monitor, Stream and up to one more mix")
+            .build(),
+    );
+    view_toggle.add(
+        adw::Toggle::builder()
+            .name("advanced")
+            .label("Advanced")
+            .tooltip("Any number of mixes")
+            .build(),
+    );
+    view_toggle.set_active_name(Some(if config.borrow().ui.advanced {
+        "advanced"
+    } else {
+        "simple"
+    }));
+    let header = adw::HeaderBar::builder().title_widget(&view_toggle).build();
 
     let menu = gio::Menu::new();
     let menu_settings = gio::Menu::new();
     menu_settings.append(Some("Audio Setup…"), Some("win.setup"));
     menu_settings.append(Some("Wave XLR…"), Some("win.wave-xlr"));
     menu_settings.append(Some("MIDI Controllers…"), Some("win.midi"));
-    menu_settings.append(Some("Enable VOD Mix"), Some("win.vod-mix"));
+    menu_settings.append(Some("Add Mix…"), Some("win.add-mix"));
     menu_settings.append(Some("Start at Login"), Some("win.autostart"));
     menu.append_section(None, &menu_settings);
     let menu_general = gio::Menu::new();
@@ -213,9 +268,11 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
         .build();
     header.pack_end(&menu_button);
 
+    // Its state is the devices panel's (bound below), restored from the config.
     let sidebar_toggle = gtk::ToggleButton::builder()
         .icon_name("sidebar-show-right-symbolic")
         .tooltip_text("Show Devices")
+        .active(config.borrow().ui.show_devices)
         .build();
     header.pack_end(&sidebar_toggle);
 
@@ -226,11 +283,50 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
     toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&toasts));
 
-    let split = adw::OverlaySplitView::builder()
+    // Advanced view's mixes: a sidebar with its own header bar. Shown with
+    // the faders; in Matrix mode it hides behind a toggle (`apply_view`).
+    let add_mix_button = gtk::Button::builder()
+        .icon_name("list-add-symbolic")
+        .action_name("win.add-mix")
+        .tooltip_text("Add Mix")
+        .build();
+    let mix_sidebar_header = adw::HeaderBar::builder()
+        .title_widget(&adw::WindowTitle::new("Mixes", ""))
+        .build();
+    mix_sidebar_header.pack_start(&add_mix_button);
+    let mix_sidebar = adw::ToolbarView::new();
+    mix_sidebar.add_top_bar(&mix_sidebar_header);
+    mix_sidebar.set_content(Some(&mix_list.root));
+    let mix_split = adw::OverlaySplitView::builder()
+        .sidebar(&mix_sidebar)
         .content(&toolbar)
-        .sidebar(&sidebar.root)
-        .sidebar_position(gtk::PackType::End)
         .show_sidebar(false)
+        .min_sidebar_width(260.0)
+        .max_sidebar_width(300.0)
+        .build();
+    let mix_sidebar_toggle = gtk::ToggleButton::builder()
+        .icon_name("sidebar-show-symbolic")
+        .tooltip_text("Show Mixes")
+        .visible(false)
+        .build();
+    header.pack_start(&mix_sidebar_toggle);
+    mix_sidebar_toggle
+        .bind_property("active", &mix_split, "show-sidebar")
+        .bidirectional()
+        .sync_create()
+        .build();
+
+    // The devices panel has its own header bar, which carries the window
+    // buttons while the panel covers the end of the main header bar.
+    let devices = adw::ToolbarView::new();
+    // No title: it wouldn't fit beside the window buttons in a narrow panel,
+    // and the panel's groups say what it holds.
+    devices.add_top_bar(&adw::HeaderBar::builder().show_title(false).build());
+    devices.set_content(Some(&sidebar.root));
+    let split = adw::OverlaySplitView::builder()
+        .content(&mix_split)
+        .sidebar(&devices)
+        .sidebar_position(gtk::PackType::End)
         .max_sidebar_width(320.0)
         .build();
     sidebar_toggle
@@ -242,8 +338,9 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
     let window = adw::ApplicationWindow::builder()
         .application(application)
         .title("Gleem Crossfade")
-        .default_width(1280)
-        .default_height(720)
+        .default_width(config.borrow().ui.window_width.max(360))
+        .default_height(config.borrow().ui.window_height.max(294))
+        .maximized(config.borrow().ui.maximized)
         .content(&split)
         .build();
 
@@ -259,6 +356,20 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
         add_menu,
         outputs,
         sidebar,
+        mix_list,
+        mix_header,
+        matrix,
+        view_toggle,
+        simple_only: vec![
+            inputs_heading.upcast(),
+            outputs_heading.upcast(),
+        ],
+        content,
+        strips_scroller,
+        mix_split,
+        mix_sidebar_toggle,
+        split: split.clone(),
+        sink_items: RefCell::new(vec![("System Default".to_string(), None)]),
         stack,
         error_page,
         save_pending: Cell::new(false),
@@ -282,6 +393,7 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
 
     wire_actions(&app, &window);
     wire_outputs(&app);
+    wire_mix_views(&app);
     wire_audio_events(&app);
     wire_midi_events(&app);
     app.midi.start();
@@ -347,6 +459,7 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
     }
 
     rebuild_strips(&app);
+    rebuild_mix_views(&app);
     app.manager.connect_server();
     window
 }
@@ -429,10 +542,14 @@ fn wire_audio_events(app: &Rc<App>) {
                     {
                         strip.set_levels(&v);
                     }
+                    app.matrix.set_channel_levels(id, &v);
                 }
-                LevelTarget::MonitorMix => app.outputs.monitor_level.set_levels(&v),
-                LevelTarget::StreamMix => app.outputs.stream_level.set_levels(&v),
-                LevelTarget::VodMix => app.outputs.vod_level.set_levels(&v),
+                LevelTarget::Mix(mix) => {
+                    app.outputs.set_levels(mix, &v);
+                    app.mix_list.set_levels(mix, &v);
+                    app.mix_header.set_levels(mix, &v);
+                    app.matrix.set_mix_levels(mix, &v);
+                }
                 }
             }
             #[cfg(target_os = "linux")]
@@ -468,76 +585,28 @@ fn wire_audio_events(app: &Rc<App>) {
 
 // ---- Control core -----------------------------------------------------------
 
-/// One mixer mutation, shared by MIDI dispatch and the D-Bus API (and any
-/// future remote-control surface). Actions drive the same widgets the user
-/// would, so the existing signal handlers do the config write, server
-/// apply, link-follow and debounced save — one code path for everything.
+/// One mixer mutation, shared by MIDI dispatch, the D-Bus API and the tray.
+/// Everything — remote control and every view's widgets alike — ends up in
+/// the same `set_*` functions below, which write the config, apply it on
+/// the server, follow links, sync every view and schedule the save.
 #[derive(Clone, Copy, Debug)]
 pub enum ControlAction {
-    SetChannelVolume { id: u64, mix: Mix, value: f64 },
+    SetChannelVolume { id: u64, mix: MixId, value: f64 },
     /// `muted: None` toggles.
-    SetChannelMute { id: u64, mix: Mix, muted: Option<bool> },
-    SetMasterVolume { mix: Mix, value: f64 },
-    SetMasterMute { mix: Mix, muted: Option<bool> },
+    SetChannelMute { id: u64, mix: MixId, muted: Option<bool> },
+    SetMasterVolume { mix: MixId, value: f64 },
+    SetMasterMute { mix: MixId, muted: Option<bool> },
     SelectMidiProfile { id: u64 },
 }
 
-/// The per-mix widgets of a channel strip, cloned out so no `strips` borrow
-/// is held while a `set_value`/`set_active` runs its handlers.
-fn channel_widgets(app: &App, id: u64, mix: Mix) -> Option<(gtk::Scale, gtk::ToggleButton)> {
-    let strips = app.strips.borrow();
-    let (_, strip) = strips.iter().find(|(cid, _)| *cid == id)?;
-    Some(match mix {
-        Mix::Monitor => (strip.monitor_scale.clone(), strip.monitor_mute.clone()),
-        Mix::Stream => (strip.stream_scale.clone(), strip.stream_mute.clone()),
-        Mix::Vod => (strip.vod_scale.clone(), strip.vod_mute.clone()),
-    })
-}
-
 fn perform(app: &Rc<App>, action: ControlAction) {
-    // VOD targets are inert while the VOD mix is disabled.
-    let vod_off = |mix: Mix| mix == Mix::Vod && !app.config.borrow().vod_mix_enabled;
     match action {
         ControlAction::SetChannelVolume { id, mix, value } => {
-            if vod_off(mix) {
-                return;
-            }
-            let Some((scale, _)) = channel_widgets(app, id, mix) else {
-                return;
-            };
-            scale.set_value(value.clamp(0.0, 1.0));
+            set_send_volume(app, id, mix, value);
         }
-        ControlAction::SetChannelMute { id, mix, muted } => {
-            if vod_off(mix) {
-                return;
-            }
-            let Some((_, mute)) = channel_widgets(app, id, mix) else {
-                return;
-            };
-            mute.set_active(muted.unwrap_or(!mute.is_active()));
-        }
-        ControlAction::SetMasterVolume { mix, value } => {
-            if vod_off(mix) {
-                return;
-            }
-            let scale = match mix {
-                Mix::Monitor => app.outputs.monitor_scale.clone(),
-                Mix::Stream => app.outputs.stream_scale.clone(),
-                Mix::Vod => app.outputs.vod_scale.clone(),
-            };
-            scale.set_value(value.clamp(0.0, 1.0));
-        }
-        ControlAction::SetMasterMute { mix, muted } => {
-            if vod_off(mix) {
-                return;
-            }
-            let mute = match mix {
-                Mix::Monitor => app.outputs.monitor_mute.clone(),
-                Mix::Stream => app.outputs.stream_mute.clone(),
-                Mix::Vod => app.outputs.vod_mute.clone(),
-            };
-            mute.set_active(muted.unwrap_or(!mute.is_active()));
-        }
+        ControlAction::SetChannelMute { id, mix, muted } => set_send_mute(app, id, mix, muted),
+        ControlAction::SetMasterVolume { mix, value } => set_master_volume(app, mix, value),
+        ControlAction::SetMasterMute { mix, muted } => set_master_mute(app, mix, muted),
         ControlAction::SelectMidiProfile { id } => {
             {
                 let mut cfg = app.config.borrow_mut();
@@ -565,6 +634,162 @@ fn perform(app: &Rc<App>, action: ControlAction) {
                 .add_toast(adw::Toast::new(&format!("MIDI profile: {name}")));
         }
     }
+}
+
+/// The sends a channel's link ties together: the mixes the current view
+/// shows. Simple view leaves the mixes only Advanced view shows alone, so
+/// a link never moves a level the user cannot see.
+fn linked_mixes(cfg: &Config) -> Vec<MixId> {
+    if cfg.ui.advanced {
+        cfg.mixes.iter().map(|m| m.id).collect()
+    } else {
+        cfg.simple_mixes().iter().map(|m| m.id).collect()
+    }
+}
+
+/// Set a channel's send level. A linked channel moves every linked send
+/// along (see `linked_mixes`).
+fn set_send_volume(app: &Rc<App>, id: u64, mix: MixId, value: f64) {
+    let value = value.clamp(0.0, 1.0);
+    let changed: Vec<MixId> = {
+        let mut cfg = app.config.borrow_mut();
+        if cfg.mix(mix).is_none() {
+            return;
+        }
+        let linked = linked_mixes(&cfg);
+        let Some(ch) = cfg.channel_mut(id) else {
+            return;
+        };
+        // A send outside the linked set (e.g. a MIDI fader on a mix Simple
+        // view hides) moves alone.
+        let targets = if ch.linked && linked.contains(&mix) {
+            linked
+        } else {
+            vec![mix]
+        };
+        targets
+            .into_iter()
+            .filter(|m| {
+                let send = ch.send_mut(*m);
+                let differs = send.volume != value;
+                send.volume = value;
+                differs
+            })
+            .collect()
+    };
+    if changed.is_empty() {
+        return;
+    }
+    for m in changed {
+        app.manager.apply_channel_mix(id, m);
+    }
+    sync_channel(app, id);
+    schedule_save(app);
+}
+
+/// Mute or unmute (`None` toggles) a channel's send.
+fn set_send_mute(app: &Rc<App>, id: u64, mix: MixId, muted: Option<bool>) {
+    {
+        let mut cfg = app.config.borrow_mut();
+        if cfg.mix(mix).is_none() {
+            return;
+        }
+        let Some(ch) = cfg.channel_mut(id) else {
+            return;
+        };
+        let send = ch.send_mut(mix);
+        let muted = muted.unwrap_or(!send.muted);
+        if send.muted == muted {
+            drop(cfg);
+            // Still resync: a widget may show a state the config rejected.
+            sync_channel(app, id);
+            return;
+        }
+        send.muted = muted;
+    }
+    app.manager.apply_channel_mix(id, mix);
+    sync_channel(app, id);
+    schedule_save(app);
+    refresh_leds(app);
+}
+
+fn set_master_volume(app: &Rc<App>, mix: MixId, value: f64) {
+    {
+        let mut cfg = app.config.borrow_mut();
+        let Some(m) = cfg.mix_mut(mix) else {
+            return;
+        };
+        let value = value.clamp(0.0, 1.0);
+        if m.volume == value {
+            return;
+        }
+        m.volume = value;
+    }
+    app.manager.apply_master(mix);
+    sync_masters(app);
+    schedule_save(app);
+}
+
+fn set_master_mute(app: &Rc<App>, mix: MixId, muted: Option<bool>) {
+    {
+        let mut cfg = app.config.borrow_mut();
+        let Some(m) = cfg.mix_mut(mix) else {
+            return;
+        };
+        let muted = muted.unwrap_or(!m.muted);
+        if m.muted == muted {
+            return;
+        }
+        m.muted = muted;
+    }
+    app.manager.apply_master(mix);
+    sync_masters(app);
+    schedule_save(app);
+    refresh_leds(app);
+}
+
+/// Link or unlink a channel's sends. Linking levels every linked send (see
+/// `linked_mixes`) to the mix
+/// the user is looking at (the focused one in Advanced view, the first
+/// fader in Simple view).
+fn set_linked(app: &Rc<App>, id: u64, linked: bool) {
+    let lead = {
+        let mut cfg = app.config.borrow_mut();
+        let lead = if cfg.ui.advanced {
+            cfg.ui.focus_mix
+        } else {
+            cfg.simple_mixes().first().map_or(MixId::MONITOR, |m| m.id)
+        };
+        let Some(ch) = cfg.channel_mut(id) else {
+            return;
+        };
+        ch.linked = linked;
+        (lead, ch.send(lead).volume)
+    };
+    // Linking aligns every mix on the lead mix's level.
+    if linked {
+        set_send_volume(app, id, lead.0, lead.1);
+    }
+    sync_channel(app, id);
+    schedule_save(app);
+}
+
+/// Route a hardware-output mix to another device.
+fn set_mix_device(app: &Rc<App>, mix: MixId, device: Option<String>) {
+    {
+        let mut cfg = app.config.borrow_mut();
+        let Some(m) = cfg.mix_mut(mix) else {
+            return;
+        };
+        let new = MixKind::Output { device };
+        if m.kind == new || !m.is_output() {
+            return;
+        }
+        m.kind = new;
+    }
+    app.manager.setup_mix_output(mix);
+    schedule_save(app);
+    refresh_mix_labels(app);
 }
 
 // ---- MIDI dispatch ----------------------------------------------------------
@@ -682,18 +907,10 @@ fn fader_value(app: &Rc<App>, source: &MidiSource, value: u8, target: &MidiTarge
         let cfg = app.config.borrow();
         match *target {
             MidiTarget::ChannelVolume { id, mix } => {
-                let c = cfg.channel(id)?;
-                match mix {
-                    Mix::Monitor => c.monitor_volume,
-                    Mix::Stream => c.stream_volume,
-                    Mix::Vod => c.vod_volume,
-                }
+                cfg.mix(mix)?;
+                cfg.channel(id)?.send(mix).volume
             }
-            MidiTarget::MasterVolume { mix } => match mix {
-                Mix::Monitor => cfg.master.monitor_volume,
-                Mix::Stream => cfg.master.stream_volume,
-                Mix::Vod => cfg.master.vod_volume,
-            },
+            MidiTarget::MasterVolume { mix } => cfg.mix(mix)?.volume,
             _ => return None,
         }
     };
@@ -817,29 +1034,16 @@ fn refresh_leds(app: &Rc<App>) {
                 }
                 let vel = match b.target {
                     MidiTarget::ChannelMute { id, mix } => {
-                        if mix == Mix::Vod && !cfg.vod_mix_enabled {
-                            continue;
-                        }
-                        let Some(c) = cfg.channel(id) else {
+                        let (Some(c), Some(_)) = (cfg.channel(id), cfg.mix(mix)) else {
                             continue;
                         };
-                        let lit = match mix {
-                            Mix::Monitor => c.monitor_muted,
-                            Mix::Stream => c.stream_muted,
-                            Mix::Vod => c.vod_muted,
-                        };
-                        if lit { on } else { off }
+                        if c.send(mix).muted { on } else { off }
                     }
                     MidiTarget::MasterMute { mix } => {
-                        if mix == Mix::Vod && !cfg.vod_mix_enabled {
+                        let Some(m) = cfg.mix(mix) else {
                             continue;
-                        }
-                        let lit = match mix {
-                            Mix::Monitor => cfg.master.monitor_muted,
-                            Mix::Stream => cfg.master.stream_muted,
-                            Mix::Vod => cfg.master.vod_muted,
                         };
-                        if lit { on } else { off }
+                        if m.muted { on } else { off }
                     }
                     MidiTarget::SelectProfile { profile } => {
                         if profile == cfg.midi.active_profile { on } else { off }
@@ -1051,28 +1255,26 @@ fn refresh_devices(app: &Rc<App>) {
             };
             strip.set_input_options(&options, &ch.assignment);
         }
-        app.outputs
-            .set_output_sinks(&sink_items, &cfg.master.monitor_device);
+        app.outputs.set_output_sinks(&sink_items, &cfg);
     }
-    update_sidebar(app);
+    *app.sink_items.borrow_mut() = sink_items;
+    refresh_mix_labels(app);
 }
 
-fn update_sidebar(app: &Rc<App>) {
-    let cfg = app.config.borrow().clone();
-    let sinks = app.manager.output_sinks();
-    let monitor_label = cfg
-        .master
-        .monitor_device
-        .as_ref()
-        .and_then(|d| {
-            sinks
-                .iter()
-                .find(|s| &s.name == d)
-                .map(|s| s.description.clone())
-        })
-        .unwrap_or_else(|| "system default output".to_string());
-    let manager = app.manager.clone();
-    app.sidebar.update(&cfg, &monitor_label, &move |ch| match &ch.assignment {
+/// Where a mix can be found, for subtitles: the device a hardware output
+/// plays on, the microphone name a virtual microphone appears as.
+fn mix_where(app: &App, mix: &MixConfig) -> String {
+    let label = app.manager.mix_device_label(mix.id);
+    if mix.is_output() {
+        label
+    } else {
+        format!("“{label}”")
+    }
+}
+
+/// What feeds a channel, for subtitles.
+fn describe_channel(manager: &AudioManager, ch: &ChannelConfig) -> String {
+    match &ch.assignment {
         None => "No input".to_string(),
         Some(Assignment::Source { name }) => manager
             .source_description(name)
@@ -1085,7 +1287,451 @@ fn update_sidebar(app: &Rc<App>) {
         Some(Assignment::Virtual) => {
             format!("Virtual device — “{}”", manager.channel_device_label(ch.id))
         }
+    }
+}
+
+fn update_sidebar(app: &Rc<App>) {
+    let cfg = app.config.borrow().clone();
+    let manager = app.manager.clone();
+    let where_ = |mix: &MixConfig| {
+        if mix.is_output() {
+            format!("Routed to {}", app.manager.mix_device_label(mix.id))
+        } else {
+            format!("“{}” microphone", app.manager.mix_device_label(mix.id))
+        }
+    };
+    let describe = move |ch: &ChannelConfig| describe_channel(&manager, ch);
+    app.sidebar.update(&cfg, &where_, &describe);
+    // The matrix names channels, inputs and devices too (names change on
+    // rename, devices when they appear).
+    app.matrix.update_labels(&cfg, &|m| mix_where(app, m), &describe);
+}
+
+/// Device names changed: refresh every subtitle that shows them.
+fn refresh_mix_labels(app: &Rc<App>) {
+    let cfg = app.config.borrow().clone();
+    app.mix_list.update_subtitles(&cfg, &|m| mix_where(app, m));
+    if cfg.ui.advanced && !cfg.ui.matrix {
+        app.mix_header.show(&cfg, &|m| mix_where(app, m));
+    }
+    update_sidebar(app);
+}
+
+// ---- Mix views ------------------------------------------------------------------
+
+/// The strip layout the current view asks for.
+fn strip_layout(cfg: &Config) -> StripLayout {
+    if cfg.ui.advanced {
+        StripLayout::Focus {
+            focus: cfg.ui.focus_mix,
+            others: cfg
+                .mixes
+                .iter()
+                .map(|m| m.id)
+                .filter(|id| *id != cfg.ui.focus_mix)
+                .collect(),
+        }
+    } else {
+        StripLayout::Columns(cfg.simple_mixes().iter().map(|m| m.id).collect())
+    }
+}
+
+/// Show what the Simple/Advanced and Faders/Matrix choices ask for.
+fn apply_view(app: &Rc<App>) {
+    let cfg = app.config.borrow().clone();
+    let advanced = cfg.ui.advanced;
+    let matrix = advanced && cfg.ui.matrix;
+    for w in &app.simple_only {
+        w.set_visible(!advanced);
+    }
+    app.outputs.root.set_visible(!advanced);
+    app.strips_scroller.set_vscrollbar_policy(if advanced {
+        gtk::PolicyType::Automatic
+    } else {
+        gtk::PolicyType::Never
     });
+    // The mixes sidebar goes with the faders; Matrix mode shows every mix
+    // already, so the sidebar hides behind its header toggle there (open if
+    // it was open when Matrix mode was last left).
+    app.mix_split
+        .set_show_sidebar(advanced && (!matrix || cfg.ui.matrix_mixes));
+    app.mix_sidebar_toggle.set_visible(matrix);
+    app.mix_header.root.set_visible(advanced);
+    app.content
+        .set_visible_child_name(if matrix { "matrix" } else { "strips" });
+    if matrix {
+        app.mix_header.show_routing();
+    } else if advanced {
+        app.mix_header.show(&cfg, &|m| mix_where(app, m));
+    }
+    app.mix_header
+        .view
+        .set_active_name(Some(mix_list::view_name(cfg.ui.matrix)));
+    app.mix_list.select(cfg.ui.focus_mix);
+    let layout = strip_layout(&cfg);
+    for (_, strip) in app.strips.borrow().iter() {
+        strip.set_layout(&layout, &cfg);
+    }
+}
+
+/// Mixes were added, removed, renamed, recolored or re-kinded: rebuild
+/// every view showing them.
+fn rebuild_mix_views(app: &Rc<App>) {
+    let cfg = app.config.borrow().clone();
+    super::update_mix_css(&cfg);
+    app.outputs.rebuild(&cfg);
+    app.mix_list.rebuild(&cfg, &|m| mix_where(app, m));
+    rebuild_matrix(app);
+    // A layout naming the same mixes may still show stale names.
+    for (_, strip) in app.strips.borrow().iter() {
+        strip.set_layout(&StripLayout::Columns(Vec::new()), &cfg);
+    }
+    apply_view(app);
+    update_sidebar(app);
+}
+
+fn rebuild_matrix(app: &Rc<App>) {
+    let cfg = app.config.borrow().clone();
+    let manager = app.manager.clone();
+    app.matrix.rebuild(
+        &cfg,
+        &|m| mix_where(app, m),
+        &move |ch| describe_channel(&manager, ch),
+        cfg.channels.len() < MAX_CHANNELS,
+    );
+}
+
+/// Push one channel's sends into every view showing them. Runs on every
+/// fader tick, so it touches only that channel's widgets.
+fn sync_channel(app: &Rc<App>, id: u64) {
+    let cfg = app.config.borrow();
+    let Some(ch) = cfg.channel(id) else {
+        return;
+    };
+    if let Some((_, strip)) = app.strips.borrow().iter().find(|(cid, _)| *cid == id) {
+        strip.load_config(ch);
+    }
+    app.matrix.load_channel(&cfg, id);
+}
+
+/// Push the mixes' master levels into every view showing them.
+fn sync_masters(app: &Rc<App>) {
+    let cfg = app.config.borrow();
+    app.outputs.load_config(&cfg);
+    app.matrix.load_masters(&cfg);
+    app.mix_header.load_config(&cfg);
+}
+
+/// Matrix mode keeps its own mixes-sidebar state: note it before leaving
+/// (or saving) Matrix mode, since the faders always show the sidebar.
+fn note_matrix_sidebar(app: &App, cfg: &mut Config) {
+    if cfg.ui.advanced && cfg.ui.matrix {
+        cfg.ui.matrix_mixes = app.mix_split.shows_sidebar();
+    }
+}
+
+/// The window's size and panels, saved when it closes and when the app quits.
+fn remember_window(app: &App, window: &adw::ApplicationWindow) {
+    let mut cfg = app.config.borrow_mut();
+    note_matrix_sidebar(app, &mut cfg);
+    cfg.ui.show_devices = app.split.shows_sidebar();
+    cfg.ui.maximized = window.is_maximized();
+    // GTK keeps the default size at the window's unmaximized size as the
+    // user resizes it.
+    let (width, height) = window.default_size();
+    if width > 0 && height > 0 {
+        cfg.ui.window_width = width;
+        cfg.ui.window_height = height;
+    }
+}
+
+fn set_advanced(app: &Rc<App>, advanced: bool) {
+    {
+        let mut cfg = app.config.borrow_mut();
+        if cfg.ui.advanced == advanced {
+            return;
+        }
+        note_matrix_sidebar(app, &mut cfg);
+        cfg.ui.advanced = advanced;
+    }
+    app.view_toggle
+        .set_active_name(Some(if advanced { "advanced" } else { "simple" }));
+    apply_view(app);
+    schedule_save(app);
+}
+
+fn set_focus(app: &Rc<App>, mix: MixId) {
+    {
+        let mut cfg = app.config.borrow_mut();
+        if cfg.mix(mix).is_none() {
+            return;
+        }
+        // Picking a mix means looking at its faders.
+        if cfg.ui.focus_mix == mix && !cfg.ui.matrix {
+            return;
+        }
+        note_matrix_sidebar(app, &mut cfg);
+        cfg.ui.focus_mix = mix;
+        cfg.ui.matrix = false;
+    }
+    apply_view(app);
+    schedule_save(app);
+}
+
+fn wire_mix_views(app: &Rc<App>) {
+    let weak = Rc::downgrade(app);
+    app.view_toggle.connect_active_name_notify(move |group| {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        if let Some(name) = group.active_name() {
+            set_advanced(&app, name == "advanced");
+        }
+    });
+    let weak = Rc::downgrade(app);
+    app.mix_header.view.connect_active_name_notify(move |group| {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let matrix = group.active_name().is_some_and(|n| n == "matrix");
+        {
+            let mut cfg = app.config.borrow_mut();
+            if cfg.ui.matrix == matrix {
+                return;
+            }
+            note_matrix_sidebar(&app, &mut cfg);
+            cfg.ui.matrix = matrix;
+        }
+        apply_view(&app);
+        schedule_save(&app);
+    });
+    {
+        let weak = Rc::downgrade(app);
+        *app.mix_list.on_focus.borrow_mut() = Some(Rc::new(move |mix| {
+            if let Some(app) = weak.upgrade() {
+                set_focus(&app, mix);
+            }
+        }));
+    }
+    {
+        let mut hooks = app.mix_header.hooks.borrow_mut();
+        let weak = Rc::downgrade(app);
+        hooks.volume = Some(Rc::new(move |mix, v| {
+            if let Some(app) = weak.upgrade() {
+                set_master_volume(&app, mix, v);
+            }
+        }));
+        let weak = Rc::downgrade(app);
+        hooks.mute = Some(Rc::new(move |mix, muted| {
+            if let Some(app) = weak.upgrade() {
+                set_master_mute(&app, mix, Some(muted));
+            }
+        }));
+        hooks.learn = Some(learn_hook(app));
+    }
+    {
+        let mut hooks = app.matrix.hooks.borrow_mut();
+        let weak = Rc::downgrade(app);
+        hooks.volume = Some(Rc::new(move |id, mix, v| {
+            if let Some(app) = weak.upgrade() {
+                set_send_volume(&app, id, mix, v);
+            }
+        }));
+        let weak = Rc::downgrade(app);
+        hooks.mute = Some(Rc::new(move |id, mix, muted| {
+            if let Some(app) = weak.upgrade() {
+                set_send_mute(&app, id, mix, Some(muted));
+            }
+        }));
+        let weak = Rc::downgrade(app);
+        hooks.link = Some(Rc::new(move |id, linked| {
+            if let Some(app) = weak.upgrade() {
+                set_linked(&app, id, linked);
+            }
+        }));
+        let weak = Rc::downgrade(app);
+        hooks.master_volume = Some(Rc::new(move |mix, v| {
+            if let Some(app) = weak.upgrade() {
+                set_master_volume(&app, mix, v);
+            }
+        }));
+        let weak = Rc::downgrade(app);
+        hooks.master_mute = Some(Rc::new(move |mix, muted| {
+            if let Some(app) = weak.upgrade() {
+                set_master_mute(&app, mix, Some(muted));
+            }
+        }));
+        hooks.learn = Some(learn_hook(app));
+    }
+}
+
+/// The MIDI-learn callback views attach to right-clicks.
+fn learn_hook(app: &Rc<App>) -> Rc<dyn Fn(MidiTarget)> {
+    let weak = Rc::downgrade(app);
+    Rc::new(move |target| {
+        if let Some(app) = weak.upgrade() {
+            open_learn_dialog(&app, target);
+        }
+    })
+}
+
+/// How many more microphone mixes the platform can host.
+fn mic_available(app: &App, cfg: &Config) -> bool {
+    app.manager
+        .max_virtual_mics()
+        .is_none_or(|max| cfg.mixes.iter().filter(|m| !m.is_output()).count() < max)
+}
+
+/// New Mix (`editing: None`) or Edit Mix dialog.
+fn open_mix_dialog(app: &Rc<App>, editing: Option<MixId>) {
+    let Some(window) = app.window.upgrade() else {
+        return;
+    };
+    let cfg = app.config.borrow().clone();
+    if editing.is_none() && cfg.mixes.len() >= config::MAX_MIXES {
+        return;
+    }
+    let weak = Rc::downgrade(app);
+    mix_dialog::open(
+        &window,
+        MixDialogDeps {
+            editing,
+            mic_available: mic_available(app, &cfg),
+            config: cfg,
+            sinks: app.sink_items.borrow().clone(),
+            on_apply: Box::new(move |req| {
+                if let Some(app) = weak.upgrade() {
+                    match editing {
+                        Some(mix) => edit_mix(&app, mix, req),
+                        None => create_mix(&app, req),
+                    }
+                }
+            }),
+        },
+    );
+}
+
+fn create_mix(app: &Rc<App>, req: MixRequest) {
+    let id = {
+        let mut cfg = app.config.borrow_mut();
+        let Some(id) = cfg.add_mix(&req.name, req.kind.clone(), Some(req.color), req.copy_from)
+        else {
+            return;
+        };
+        let simple_room = cfg.simple_mixes().len() < config::MAX_SIMPLE_MIXES;
+        if let Some(m) = cfg.mix_mut(id) {
+            m.show_in_simple = req.show_in_simple && simple_room;
+        }
+        if req.echo_protection && req.kind == MixKind::VirtualMic {
+            for ch in cfg.echo_channels(&req.name) {
+                if let Some(c) = cfg.channel_mut(ch) {
+                    c.send_mut(id).muted = true;
+                }
+            }
+        }
+        if cfg.ui.advanced {
+            note_matrix_sidebar(app, &mut cfg);
+            cfg.ui.focus_mix = id;
+            cfg.ui.matrix = false;
+        }
+        id
+    };
+    app.manager.apply_mixes();
+    rebuild_mix_views(app);
+    schedule_save(app);
+    refresh_leds(app);
+    let name = app
+        .config
+        .borrow()
+        .mix(id)
+        .map(|m| m.name.clone())
+        .unwrap_or_default();
+    app.toasts.add_toast(adw::Toast::new(&format!("Added {name}")));
+}
+
+fn edit_mix(app: &Rc<App>, mix: MixId, req: MixRequest) {
+    let (kind_changed, device_changed) = {
+        let mut cfg = app.config.borrow_mut();
+        let simple_others = cfg
+            .mixes
+            .iter()
+            .filter(|m| m.show_in_simple && m.id != mix)
+            .count();
+        let Some(m) = cfg.mix_mut(mix) else {
+            return;
+        };
+        let kind_changed = m.is_output() != matches!(req.kind, MixKind::Output { .. });
+        let device_changed = !kind_changed && m.kind != req.kind;
+        m.name = req.name;
+        m.color = Some(req.color);
+        if !m.permanent() {
+            m.kind = req.kind;
+            m.show_in_simple =
+                req.show_in_simple && simple_others < config::MAX_SIMPLE_MIXES;
+        } else if m.is_output() {
+            // The Monitor mix can still change its device.
+            if let MixKind::Output { .. } = req.kind {
+                m.kind = req.kind;
+            }
+        }
+        (kind_changed, device_changed)
+    };
+    // Renames recreate the microphone; kind changes swap the output stage.
+    app.manager.apply_mixes();
+    if kind_changed {
+        // The master level moves between the sends and the device loopback.
+        let ids: Vec<u64> = app.config.borrow().channels.iter().map(|c| c.id).collect();
+        for id in ids {
+            app.manager.apply_channel_mix(id, mix);
+        }
+        app.manager.apply_master(mix);
+    }
+    if device_changed {
+        app.manager.setup_mix_output(mix);
+    }
+    rebuild_mix_views(app);
+    refresh_devices(app);
+    schedule_save(app);
+}
+
+fn confirm_remove_mix(app: &Rc<App>, mix: MixId) {
+    let Some(window) = app.window.upgrade() else {
+        return;
+    };
+    let Some(m) = app.config.borrow().mix(mix).cloned() else {
+        return;
+    };
+    if m.permanent() {
+        return;
+    }
+    let body = if m.is_output() {
+        format!("“{}” will stop playing, and every channel’s level in it is lost.", m.name)
+    } else {
+        format!(
+            "The “{}” microphone disappears from every app using it, and every channel’s level in it is lost.",
+            m.mic_description()
+        )
+    };
+    let confirm = adw::AlertDialog::builder()
+        .heading(format!("Remove {}?", m.name))
+        .body(body)
+        .default_response("cancel")
+        .close_response("cancel")
+        .build();
+    confirm.add_responses(&[("cancel", "Cancel"), ("remove", "Remove")]);
+    confirm.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+    let app = app.clone();
+    confirm.connect_response(Some("remove"), move |_, _| {
+        if !app.config.borrow_mut().remove_mix(mix) {
+            return;
+        }
+        app.manager.apply_mixes();
+        app.midi_pickup.borrow_mut().clear();
+        rebuild_mix_views(&app);
+        schedule_save(&app);
+        refresh_leds(&app);
+    });
+    confirm.present(Some(&window));
 }
 
 // ---- Channel strips (dynamic) -------------------------------------------------
@@ -1096,13 +1742,13 @@ fn rebuild_strips(app: &Rc<App>) {
     while let Some(child) = app.strips_box.first_child() {
         app.strips_box.remove(&child);
     }
-    let channels = app.config.borrow().channels.clone();
-    let vod = app.config.borrow().vod_mix_enabled;
+    let cfg = app.config.borrow().clone();
+    let channels = cfg.channels.clone();
+    let layout = strip_layout(&cfg);
     let mut strips = Vec::with_capacity(channels.len());
     for ch in &channels {
-        let strip = ChannelStrip::new();
-        strip.load_config(ch);
-        strip.set_vod_visible(vod);
+        let strip = ChannelStrip::new(ch.id);
+        strip.set_layout(&layout, &cfg);
         if ch.permanent {
             // Shown but disabled: permanent strips keep the exact same
             // header layout as removable ones.
@@ -1118,6 +1764,7 @@ fn rebuild_strips(app: &Rc<App>) {
     app.add_button.set_visible(channels.len() < MAX_CHANNELS);
     *app.strips.borrow_mut() = strips;
     rebuild_add_menu(app);
+    rebuild_matrix(app);
     refresh_devices(app);
 }
 
@@ -1139,15 +1786,44 @@ fn rebuild_add_menu(app: &Rc<App>) {
 }
 
 fn wire_strip(app: &Rc<App>, strip: &ChannelStrip, id: u64) {
-    // Right-click on any fader or mute binds a MIDI control to it; on the
-    // color button it binds a pad that lights up in the channel's color.
+    // Right-click on any fader or mute binds a MIDI control to it (the
+    // strip attaches those itself); on the color button it binds a pad
+    // that lights up in the channel's color.
     attach_learn(app, &strip.color, MidiTarget::ChannelColor { id });
-    attach_learn(app, &strip.monitor_scale, MidiTarget::ChannelVolume { id, mix: Mix::Monitor });
-    attach_learn(app, &strip.stream_scale, MidiTarget::ChannelVolume { id, mix: Mix::Stream });
-    attach_learn(app, &strip.vod_scale, MidiTarget::ChannelVolume { id, mix: Mix::Vod });
-    attach_learn(app, &strip.monitor_mute, MidiTarget::ChannelMute { id, mix: Mix::Monitor });
-    attach_learn(app, &strip.stream_mute, MidiTarget::ChannelMute { id, mix: Mix::Stream });
-    attach_learn(app, &strip.vod_mute, MidiTarget::ChannelMute { id, mix: Mix::Vod });
+    {
+        let mut hooks = strip.hooks.borrow_mut();
+        let weak = Rc::downgrade(app);
+        hooks.volume = Some(Rc::new(move |mix, v| {
+            if let Some(app) = weak.upgrade() {
+                set_send_volume(&app, id, mix, v);
+            }
+        }));
+        let weak = Rc::downgrade(app);
+        hooks.mute = Some(Rc::new(move |mix, muted| {
+            if let Some(app) = weak.upgrade() {
+                set_send_mute(&app, id, mix, Some(muted));
+            }
+        }));
+        let weak = Rc::downgrade(app);
+        hooks.focus = Some(Rc::new(move |mix| {
+            if let Some(app) = weak.upgrade() {
+                set_focus(&app, mix);
+            }
+        }));
+        hooks.learn = Some(learn_hook(app));
+    }
+    {
+        let weak = Rc::downgrade(app);
+        let guard = strip.guard.clone();
+        strip.link.connect_toggled(move |btn| {
+            if guard.get() {
+                return;
+            }
+            if let Some(app) = weak.upgrade() {
+                set_linked(&app, id, btn.is_active());
+            }
+        });
+    }
 
     {
         let app = app.clone();
@@ -1161,6 +1837,7 @@ fn wire_strip(app: &Rc<App>, strip: &ChannelStrip, id: u64) {
             }
             schedule_save(&app);
             refresh_leds(&app);
+            rebuild_matrix(&app);
         });
     }
 
@@ -1180,10 +1857,12 @@ fn wire_strip(app: &Rc<App>, strip: &ChannelStrip, id: u64) {
                 ch.name = text;
             }
             schedule_save(&app);
+            // The sidebar update also renames the channel in the matrix.
             update_sidebar(&app);
             rebuild_add_menu(&app);
-            // Virtual/App channels expose a device named after the channel;
-            // rebuild the channel sink once the user stops typing.
+            // Once the user stops typing: Virtual/App channels expose a
+            // device named after the channel, so rebuild the channel sink;
+            // and rebuild the matrix for the tooltips naming the channel.
             let epoch = {
                 let mut epochs = app.rename_epoch.borrow_mut();
                 let e = epochs.entry(id).or_insert(0);
@@ -1204,6 +1883,7 @@ fn wire_strip(app: &Rc<App>, strip: &ChannelStrip, id: u64) {
                 if needs_sink {
                     app.manager.rebuild_channel(id);
                 }
+                rebuild_matrix(&app);
             });
         });
     }
@@ -1239,172 +1919,7 @@ fn wire_strip(app: &Rc<App>, strip: &ChannelStrip, id: u64) {
             app.manager.rebuild_channel(id);
             schedule_save(&app);
             refresh_devices(&app);
-        });
-    }
-
-    {
-        let app = app.clone();
-        let guard = strip.guard.clone();
-        let others = [strip.stream_scale.clone(), strip.vod_scale.clone()];
-        strip.monitor_scale.connect_value_changed(move |scale| {
-            if guard.get() {
-                return;
-            }
-            let v = scale.value();
-            let linked = {
-                let mut cfg = app.config.borrow_mut();
-                let Some(ch) = cfg.channel_mut(id) else {
-                    return;
-                };
-                ch.monitor_volume = v;
-                ch.linked
-            };
-            app.manager.apply_channel_mix(id, Mix::Monitor);
-            if linked {
-                for other in &others {
-                    other.set_value(v);
-                }
-            }
-            schedule_save(&app);
-        });
-    }
-
-    {
-        let app = app.clone();
-        let guard = strip.guard.clone();
-        let others = [strip.monitor_scale.clone(), strip.vod_scale.clone()];
-        strip.stream_scale.connect_value_changed(move |scale| {
-            if guard.get() {
-                return;
-            }
-            let v = scale.value();
-            let linked = {
-                let mut cfg = app.config.borrow_mut();
-                let Some(ch) = cfg.channel_mut(id) else {
-                    return;
-                };
-                ch.stream_volume = v;
-                ch.linked
-            };
-            app.manager.apply_channel_mix(id, Mix::Stream);
-            if linked {
-                for other in &others {
-                    other.set_value(v);
-                }
-            }
-            schedule_save(&app);
-        });
-    }
-
-    {
-        let app = app.clone();
-        let guard = strip.guard.clone();
-        let others = [strip.monitor_scale.clone(), strip.stream_scale.clone()];
-        strip.vod_scale.connect_value_changed(move |scale| {
-            if guard.get() {
-                return;
-            }
-            let v = scale.value();
-            let linked = {
-                let mut cfg = app.config.borrow_mut();
-                let Some(ch) = cfg.channel_mut(id) else {
-                    return;
-                };
-                ch.vod_volume = v;
-                ch.linked
-            };
-            app.manager.apply_channel_mix(id, Mix::Vod);
-            if linked {
-                for other in &others {
-                    other.set_value(v);
-                }
-            }
-            schedule_save(&app);
-        });
-    }
-
-    {
-        let app = app.clone();
-        let guard = strip.guard.clone();
-        strip.monitor_mute.connect_toggled(move |btn| {
-            if guard.get() {
-                return;
-            }
-            {
-                let mut cfg = app.config.borrow_mut();
-                let Some(ch) = cfg.channel_mut(id) else {
-                    return;
-                };
-                ch.monitor_muted = btn.is_active();
-            }
-            app.manager.apply_channel_mix(id, Mix::Monitor);
-            schedule_save(&app);
-            refresh_leds(&app);
-        });
-    }
-
-    {
-        let app = app.clone();
-        let guard = strip.guard.clone();
-        strip.stream_mute.connect_toggled(move |btn| {
-            if guard.get() {
-                return;
-            }
-            {
-                let mut cfg = app.config.borrow_mut();
-                let Some(ch) = cfg.channel_mut(id) else {
-                    return;
-                };
-                ch.stream_muted = btn.is_active();
-            }
-            app.manager.apply_channel_mix(id, Mix::Stream);
-            schedule_save(&app);
-            refresh_leds(&app);
-        });
-    }
-
-    {
-        let app = app.clone();
-        let guard = strip.guard.clone();
-        strip.vod_mute.connect_toggled(move |btn| {
-            if guard.get() {
-                return;
-            }
-            {
-                let mut cfg = app.config.borrow_mut();
-                let Some(ch) = cfg.channel_mut(id) else {
-                    return;
-                };
-                ch.vod_muted = btn.is_active();
-            }
-            app.manager.apply_channel_mix(id, Mix::Vod);
-            schedule_save(&app);
-            refresh_leds(&app);
-        });
-    }
-
-    {
-        let app = app.clone();
-        let guard = strip.guard.clone();
-        let monitor_scale = strip.monitor_scale.clone();
-        let stream_scale = strip.stream_scale.clone();
-        let vod_scale = strip.vod_scale.clone();
-        strip.link.connect_toggled(move |btn| {
-            if guard.get() {
-                return;
-            }
-            {
-                let mut cfg = app.config.borrow_mut();
-                let Some(ch) = cfg.channel_mut(id) else {
-                    return;
-                };
-                ch.linked = btn.is_active();
-            }
-            if btn.is_active() {
-                stream_scale.set_value(monitor_scale.value());
-                vod_scale.set_value(monitor_scale.value());
-            }
-            schedule_save(&app);
+            rebuild_matrix(&app);
         });
     }
 
@@ -1493,122 +2008,32 @@ fn wire_strip(app: &Rc<App>, strip: &ChannelStrip, id: u64) {
 // ---- Outputs section -----------------------------------------------------------
 
 fn wire_outputs(app: &Rc<App>) {
-    attach_learn(app, &app.outputs.monitor_scale, MidiTarget::MasterVolume { mix: Mix::Monitor });
-    attach_learn(app, &app.outputs.stream_scale, MidiTarget::MasterVolume { mix: Mix::Stream });
-    attach_learn(app, &app.outputs.vod_scale, MidiTarget::MasterVolume { mix: Mix::Vod });
-    attach_learn(app, &app.outputs.monitor_mute, MidiTarget::MasterMute { mix: Mix::Monitor });
-    attach_learn(app, &app.outputs.stream_mute, MidiTarget::MasterMute { mix: Mix::Stream });
-    attach_learn(app, &app.outputs.vod_mute, MidiTarget::MasterMute { mix: Mix::Vod });
-
-    {
-        let app = app.clone();
-        app.clone()
-            .outputs
-            .monitor_device
-            .connect_selected_notify(move |dd| {
-                if app.outputs.guard.get() {
-                    return;
-                }
-                let device = app
-                    .outputs
-                    .sink_entries
-                    .borrow()
-                    .get(dd.selected() as usize)
-                    .cloned()
-                    .flatten();
-                {
-                    let mut cfg = app.config.borrow_mut();
-                    if cfg.master.monitor_device == device {
-                        return;
-                    }
-                    cfg.master.monitor_device = device;
-                }
-                app.manager.setup_monitor_output();
-                schedule_save(&app);
-                update_sidebar(&app);
-            });
-    }
-    {
-        let app = app.clone();
-        app.clone()
-            .outputs
-            .monitor_scale
-            .connect_value_changed(move |scale| {
-                if app.outputs.guard.get() {
-                    return;
-                }
-                app.config.borrow_mut().master.monitor_volume = scale.value();
-                app.manager.apply_master_monitor();
-                schedule_save(&app);
-            });
-    }
-    {
-        let app = app.clone();
-        app.clone()
-            .outputs
-            .monitor_mute
-            .connect_toggled(move |btn| {
-                if app.outputs.guard.get() {
-                    return;
-                }
-                app.config.borrow_mut().master.monitor_muted = btn.is_active();
-                app.manager.apply_master_monitor();
-                schedule_save(&app);
-                refresh_leds(&app);
-            });
-    }
-    {
-        let app = app.clone();
-        app.clone()
-            .outputs
-            .stream_scale
-            .connect_value_changed(move |scale| {
-                if app.outputs.guard.get() {
-                    return;
-                }
-                app.config.borrow_mut().master.stream_volume = scale.value();
-                app.manager.apply_master_stream();
-                schedule_save(&app);
-            });
-    }
-    {
-        let app = app.clone();
-        app.clone().outputs.stream_mute.connect_toggled(move |btn| {
-            if app.outputs.guard.get() {
-                return;
-            }
-            app.config.borrow_mut().master.stream_muted = btn.is_active();
-            app.manager.apply_master_stream();
-            schedule_save(&app);
-            refresh_leds(&app);
-        });
-    }
-    {
-        let app = app.clone();
-        app.clone()
-            .outputs
-            .vod_scale
-            .connect_value_changed(move |scale| {
-                if app.outputs.guard.get() {
-                    return;
-                }
-                app.config.borrow_mut().master.vod_volume = scale.value();
-                app.manager.apply_master_vod();
-                schedule_save(&app);
-            });
-    }
-    {
-        let app = app.clone();
-        app.clone().outputs.vod_mute.connect_toggled(move |btn| {
-            if app.outputs.guard.get() {
-                return;
-            }
-            app.config.borrow_mut().master.vod_muted = btn.is_active();
-            app.manager.apply_master_vod();
-            schedule_save(&app);
-            refresh_leds(&app);
-        });
-    }
+    let mut hooks = app.outputs.hooks.borrow_mut();
+    let weak = Rc::downgrade(app);
+    hooks.volume = Some(Rc::new(move |mix, v| {
+        if let Some(app) = weak.upgrade() {
+            set_master_volume(&app, mix, v);
+        }
+    }));
+    let weak = Rc::downgrade(app);
+    hooks.mute = Some(Rc::new(move |mix, muted| {
+        if let Some(app) = weak.upgrade() {
+            set_master_mute(&app, mix, Some(muted));
+        }
+    }));
+    let weak = Rc::downgrade(app);
+    hooks.device = Some(Rc::new(move |mix, device| {
+        if let Some(app) = weak.upgrade() {
+            set_mix_device(&app, mix, device);
+        }
+    }));
+    let weak = Rc::downgrade(app);
+    hooks.show_advanced = Some(Rc::new(move || {
+        if let Some(app) = weak.upgrade() {
+            set_advanced(&app, true);
+        }
+    }));
+    hooks.learn = Some(learn_hook(app));
 }
 
 // ---- Setup assistant --------------------------------------------------------
@@ -1813,31 +2238,34 @@ fn wire_actions(app: &Rc<App>, window: &adw::ApplicationWindow) {
     }
     window.add_action(&add_catch_all);
 
-    let vod = gio::SimpleAction::new_stateful(
-        "vod-mix",
-        None,
-        &app.config.borrow().vod_mix_enabled.to_variant(),
-    );
+    let add_mix = gio::SimpleAction::new("add-mix", None);
     {
         let app = app.clone();
-        vod.connect_activate(move |action, _| {
-            let enable = !action
-                .state()
-                .and_then(|s| s.get::<bool>())
-                .unwrap_or(false);
-            action.set_state(&enable.to_variant());
-            app.config.borrow_mut().vod_mix_enabled = enable;
-            app.manager.apply_vod_mix();
-            app.outputs.set_vod_visible(enable);
-            for (_, strip) in app.strips.borrow().iter() {
-                strip.set_vod_visible(enable);
+        add_mix.connect_activate(move |_, _| open_mix_dialog(&app, None));
+    }
+    window.add_action(&add_mix);
+
+    let edit_mix = gio::SimpleAction::new("edit-mix", Some(glib::VariantTy::UINT32));
+    {
+        let app = app.clone();
+        edit_mix.connect_activate(move |_, param| {
+            if let Some(id) = param.and_then(|v| v.get::<u32>()) {
+                open_mix_dialog(&app, Some(MixId(id)));
             }
-            schedule_save(&app);
-            update_sidebar(&app);
-            refresh_leds(&app);
         });
     }
-    window.add_action(&vod);
+    window.add_action(&edit_mix);
+
+    let remove_mix = gio::SimpleAction::new("remove-mix", Some(glib::VariantTy::UINT32));
+    {
+        let app = app.clone();
+        remove_mix.connect_activate(move |_, param| {
+            if let Some(id) = param.and_then(|v| v.get::<u32>()) {
+                confirm_remove_mix(&app, MixId(id));
+            }
+        });
+    }
+    window.add_action(&remove_mix);
 
     let midi_action = gio::SimpleAction::new("midi", None);
     {
@@ -1875,9 +2303,9 @@ fn wire_actions(app: &Rc<App>, window: &adw::ApplicationWindow) {
                 ))
                 .version(env!("CARGO_PKG_VERSION"))
                 .comments(
-                    "Dual-mix virtual audio mixer. \
+                    "Multi-mix virtual audio mixer. \
                      Route hardware inputs and applications into independent \
-                     monitor and stream mixes.",
+                     monitor, stream and any number of other mixes.",
                 )
                 .license_type(gtk::License::Apache20)
                 .build();
@@ -1894,6 +2322,7 @@ fn wire_close(app: &Rc<App>, window: &adw::ApplicationWindow) {
     let app = app.clone();
     let notified = Cell::new(false);
     window.connect_close_request(move |win| {
+        remember_window(&app, win);
         app.config.borrow().save();
         win.set_visible(false);
         if !notified.replace(true)
@@ -1918,6 +2347,7 @@ fn wire_quit(app: &Rc<App>, application: &adw::Application, window: &adw::Applic
     let application = application.clone();
     let window = window.clone();
     quit.connect_activate(move |_, _| {
+        remember_window(&app, &window);
         app.config.borrow().save();
         // Leave controller pads dark instead of frozen at the last state.
         let lit: Vec<(String, u8, u8)> = app.midi_led.borrow_mut().drain().map(|(k, _)| k).collect();

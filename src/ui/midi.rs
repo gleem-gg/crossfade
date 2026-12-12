@@ -27,14 +27,24 @@ pub fn target_description(cfg: &Config, target: &MidiTarget) -> String {
             .map(|c| c.name.clone())
             .unwrap_or_else(|| "removed channel".to_string())
     };
+    let mix = |id: &crate::audio::MixId| {
+        cfg.mix(*id)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| "removed mix".to_string())
+    };
+    let short = |id: &crate::audio::MixId| {
+        cfg.mix(*id)
+            .map(|m| m.short_label().to_string())
+            .unwrap_or_else(|| "removed mix".to_string())
+    };
     match target {
-        MidiTarget::ChannelVolume { id, mix } => {
-            format!("{} — {} volume", channel(id), mix.label())
+        MidiTarget::ChannelVolume { id, mix: m } => {
+            format!("{} — {} volume", channel(id), short(m))
         }
-        MidiTarget::ChannelMute { id, mix } => format!("{} — {} mute", channel(id), mix.label()),
+        MidiTarget::ChannelMute { id, mix: m } => format!("{} — {} mute", channel(id), short(m)),
         MidiTarget::ChannelColor { id } => format!("{} — color pad", channel(id)),
-        MidiTarget::MasterVolume { mix } => format!("{} Mix master volume", mix.label()),
-        MidiTarget::MasterMute { mix } => format!("{} Mix master mute", mix.label()),
+        MidiTarget::MasterVolume { mix: m } => format!("{} master volume", mix(m)),
+        MidiTarget::MasterMute { mix: m } => format!("{} master mute", mix(m)),
         MidiTarget::SelectProfile { profile } => format!(
             "switching to profile “{}”",
             cfg.midi

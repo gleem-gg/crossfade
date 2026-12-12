@@ -72,6 +72,14 @@ HKLM,%MediaCategories%\%Pin.Ch7%,Name,,%Desc.Ch7%
 HKLM,%MediaCategories%\%Pin.Ch7%,Display,1,00,00,00,00
 HKLM,%MediaCategories%\%Pin.Ch8%,Name,,%Desc.Ch8%
 HKLM,%MediaCategories%\%Pin.Ch8%,Display,1,00,00,00,00
+HKLM,%MediaCategories%\%Pin.Mic3%,Name,,%Desc.Mic3%
+HKLM,%MediaCategories%\%Pin.Mic3%,Display,1,00,00,00,00
+HKLM,%MediaCategories%\%Pin.Mic4%,Name,,%Desc.Mic4%
+HKLM,%MediaCategories%\%Pin.Mic4%,Display,1,00,00,00,00
+HKLM,%MediaCategories%\%Pin.Mic5%,Name,,%Desc.Mic5%
+HKLM,%MediaCategories%\%Pin.Mic5%,Display,1,00,00,00,00
+HKLM,%MediaCategories%\%Pin.Mic6%,Name,,%Desc.Mic6%
+HKLM,%MediaCategories%\%Pin.Mic6%,Display,1,00,00,00,00
 
 [Crossfade_Device.NT.Interfaces]
 AddInterface = %KSCATEGORY_AUDIO%, %KSNAME.WaveStream%, Crossfade.I.WaveStream
@@ -124,6 +132,26 @@ AddInterface = %KSCATEGORY_RENDER%, %KSNAME.WaveCh8%, Crossfade.I.WaveCh8
 AddInterface = %KSCATEGORY_REALTIME%, %KSNAME.WaveCh8%, Crossfade.I.WaveCh8
 AddInterface = %KSCATEGORY_AUDIO%, %KSNAME.TopoCh8%, Crossfade.I.TopoCh8
 AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME.TopoCh8%, Crossfade.I.TopoCh8
+AddInterface = %KSCATEGORY_AUDIO%, %KSNAME.WaveMic3%, Crossfade.I.WaveMic3
+AddInterface = %KSCATEGORY_CAPTURE%, %KSNAME.WaveMic3%, Crossfade.I.WaveMic3
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME.WaveMic3%, Crossfade.I.WaveMic3
+AddInterface = %KSCATEGORY_AUDIO%, %KSNAME.TopoMic3%, Crossfade.I.TopoMic3
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME.TopoMic3%, Crossfade.I.TopoMic3
+AddInterface = %KSCATEGORY_AUDIO%, %KSNAME.WaveMic4%, Crossfade.I.WaveMic4
+AddInterface = %KSCATEGORY_CAPTURE%, %KSNAME.WaveMic4%, Crossfade.I.WaveMic4
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME.WaveMic4%, Crossfade.I.WaveMic4
+AddInterface = %KSCATEGORY_AUDIO%, %KSNAME.TopoMic4%, Crossfade.I.TopoMic4
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME.TopoMic4%, Crossfade.I.TopoMic4
+AddInterface = %KSCATEGORY_AUDIO%, %KSNAME.WaveMic5%, Crossfade.I.WaveMic5
+AddInterface = %KSCATEGORY_CAPTURE%, %KSNAME.WaveMic5%, Crossfade.I.WaveMic5
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME.WaveMic5%, Crossfade.I.WaveMic5
+AddInterface = %KSCATEGORY_AUDIO%, %KSNAME.TopoMic5%, Crossfade.I.TopoMic5
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME.TopoMic5%, Crossfade.I.TopoMic5
+AddInterface = %KSCATEGORY_AUDIO%, %KSNAME.WaveMic6%, Crossfade.I.WaveMic6
+AddInterface = %KSCATEGORY_CAPTURE%, %KSNAME.WaveMic6%, Crossfade.I.WaveMic6
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME.WaveMic6%, Crossfade.I.WaveMic6
+AddInterface = %KSCATEGORY_AUDIO%, %KSNAME.TopoMic6%, Crossfade.I.TopoMic6
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME.TopoMic6%, Crossfade.I.TopoMic6
 
 [Crossfade.I.WaveStream]
 AddReg = Crossfade.I.WaveStream.AddReg
@@ -285,6 +313,70 @@ HKR,,FriendlyName,,%Desc.Ch8%
 HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
 HKR,EP\0,%PKEY_AudioEngine_OEMFormat%,%REG_BINARY%,41,00,00,00,28,00,00,00,FE,FF,02,00,80,BB,00,00,00,EE,02,00,04,00,10,00,16,00,10,00,03,00,00,00,01,00,00,00,00,00,10,00,80,00,00,AA,00,38,9B,71
 
+[Crossfade.I.WaveMic3]
+AddReg = Crossfade.I.WaveMic3.AddReg
+
+[Crossfade.I.WaveMic3.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Desc.Mic3%
+
+[Crossfade.I.TopoMic3]
+AddReg = Crossfade.I.TopoMic3.AddReg
+
+[Crossfade.I.TopoMic3.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Desc.Mic3%
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,EP\0,%PKEY_AudioEngine_OEMFormat%,%REG_BINARY%,41,00,00,00,28,00,00,00,FE,FF,02,00,80,BB,00,00,00,EE,02,00,04,00,10,00,16,00,10,00,03,00,00,00,01,00,00,00,00,00,10,00,80,00,00,AA,00,38,9B,71
+
+[Crossfade.I.WaveMic4]
+AddReg = Crossfade.I.WaveMic4.AddReg
+
+[Crossfade.I.WaveMic4.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Desc.Mic4%
+
+[Crossfade.I.TopoMic4]
+AddReg = Crossfade.I.TopoMic4.AddReg
+
+[Crossfade.I.TopoMic4.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Desc.Mic4%
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,EP\0,%PKEY_AudioEngine_OEMFormat%,%REG_BINARY%,41,00,00,00,28,00,00,00,FE,FF,02,00,80,BB,00,00,00,EE,02,00,04,00,10,00,16,00,10,00,03,00,00,00,01,00,00,00,00,00,10,00,80,00,00,AA,00,38,9B,71
+
+[Crossfade.I.WaveMic5]
+AddReg = Crossfade.I.WaveMic5.AddReg
+
+[Crossfade.I.WaveMic5.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Desc.Mic5%
+
+[Crossfade.I.TopoMic5]
+AddReg = Crossfade.I.TopoMic5.AddReg
+
+[Crossfade.I.TopoMic5.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Desc.Mic5%
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,EP\0,%PKEY_AudioEngine_OEMFormat%,%REG_BINARY%,41,00,00,00,28,00,00,00,FE,FF,02,00,80,BB,00,00,00,EE,02,00,04,00,10,00,16,00,10,00,03,00,00,00,01,00,00,00,00,00,10,00,80,00,00,AA,00,38,9B,71
+
+[Crossfade.I.WaveMic6]
+AddReg = Crossfade.I.WaveMic6.AddReg
+
+[Crossfade.I.WaveMic6.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Desc.Mic6%
+
+[Crossfade.I.TopoMic6]
+AddReg = Crossfade.I.TopoMic6.AddReg
+
+[Crossfade.I.TopoMic6.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Desc.Mic6%
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,EP\0,%PKEY_AudioEngine_OEMFormat%,%REG_BINARY%,41,00,00,00,28,00,00,00,FE,FF,02,00,80,BB,00,00,00,EE,02,00,04,00,10,00,16,00,10,00,03,00,00,00,01,00,00,00,00,00,10,00,80,00,00,AA,00,38,9B,71
+
 [Crossfade_Device.NT.Services]
 AddService = CrossfadeAudio, 0x00000002, Crossfade_Service
 
@@ -340,6 +432,14 @@ KSNAME.WaveCh7 = "CfWaveCh7"
 KSNAME.TopoCh7 = "CfTopoCh7"
 KSNAME.WaveCh8 = "CfWaveCh8"
 KSNAME.TopoCh8 = "CfTopoCh8"
+KSNAME.WaveMic3 = "CfWaveMic3"
+KSNAME.TopoMic3 = "CfTopoMic3"
+KSNAME.WaveMic4 = "CfWaveMic4"
+KSNAME.TopoMic4 = "CfTopoMic4"
+KSNAME.WaveMic5 = "CfWaveMic5"
+KSNAME.TopoMic5 = "CfTopoMic5"
+KSNAME.WaveMic6 = "CfWaveMic6"
+KSNAME.TopoMic6 = "CfTopoMic6"
 Pin.StreamMix = "{C3964751-0836-44A2-9EE3-05E04E421F00}"
 Desc.StreamMix = "Crossfade Stream Mix"
 Pin.VodMix = "{C3964751-0836-44A2-9EE3-05E04E421F01}"
@@ -360,3 +460,11 @@ Pin.Ch7 = "{C3964751-0836-44A2-9EE3-05E04E421F08}"
 Desc.Ch7 = "Crossfade Channel 7"
 Pin.Ch8 = "{C3964751-0836-44A2-9EE3-05E04E421F09}"
 Desc.Ch8 = "Crossfade Channel 8"
+Pin.Mic3 = "{C3964751-0836-44A2-9EE3-05E04E421F0A}"
+Desc.Mic3 = "Crossfade Mix 3"
+Pin.Mic4 = "{C3964751-0836-44A2-9EE3-05E04E421F0B}"
+Desc.Mic4 = "Crossfade Mix 4"
+Pin.Mic5 = "{C3964751-0836-44A2-9EE3-05E04E421F0C}"
+Desc.Mic5 = "Crossfade Mix 5"
+Pin.Mic6 = "{C3964751-0836-44A2-9EE3-05E04E421F0D}"
+Desc.Mic6 = "Crossfade Mix 6"

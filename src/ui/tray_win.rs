@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-use crate::audio::Mix;
+use crate::audio::MixId;
 use crate::config::Config;
 
 use super::window::ControlAction;
@@ -62,6 +62,8 @@ struct Tray {
     icon_muted: HICON,
     /// Mute state as last shown, so refreshes stay silent.
     shown: Cell<Option<bool>>,
+    /// Mixes the mute item silenced, which unmuting restores.
+    muted_mixes: RefCell<Vec<MixId>>,
 }
 
 thread_local! {
@@ -112,6 +114,7 @@ pub fn register(_application: &adw::Application, deps: TrayDeps) -> Option<Rc<dy
         icon_live: themed_icon(ICON_LIVE, light).unwrap_or_else(fallback),
         icon_muted: themed_icon(ICON_MUTED, light).unwrap_or_else(fallback),
         shown: Cell::new(None),
+        muted_mixes: RefCell::new(Vec::new()),
     });
     TRAY.with(|t| *t.borrow_mut() = Some(tray.clone()));
     tray.update(NIM_ADD);
@@ -202,7 +205,8 @@ impl Tray {
     /// (channel id, stream-muted, name) of the microphone channel.
     fn mic(&self) -> Option<(u64, bool, String)> {
         let config = self.deps.config.borrow();
-        super::setup::mic_channel(&config).map(|c| (c.id, c.stream_muted, c.name.clone()))
+        super::setup::mic_channel(&config)
+            .map(|c| (c.id, c.send(MixId::STREAM).muted, c.name.clone()))
     }
 
     fn update(&self, op: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE) {
@@ -271,11 +275,12 @@ impl Tray {
         match chosen {
             ID_MUTE => {
                 if let Some((id, _, _)) = mic {
-                    (self.deps.perform)(ControlAction::SetChannelMute {
+                    super::toggle_mic_mute(
+                        &self.deps.config,
+                        &*self.deps.perform,
                         id,
-                        mix: Mix::Stream,
-                        muted: None,
-                    });
+                        &self.muted_mixes,
+                    );
                 }
             }
             ID_SHOW => (self.deps.present)(),

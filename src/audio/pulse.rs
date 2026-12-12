@@ -1,21 +1,24 @@
 //! PipeWire audio routing via the PulseAudio client API (served by
 //! `pipewire-pulse`), running entirely on the GTK main loop.
 //!
-//! Topology created on the server:
+//! Topology created on the server, one null-sink bus per configured mix:
 //!
 //! ```text
 //!  capture source ──┬── module-loopback ──▶ Crossfade_Monitor ── loopback ──▶ headphones
-//!  (or app stream    ├── module-loopback ──▶ Crossfade_Stream  (captured by OBS/Discord)
-//!   moved into a     └── module-loopback ──▶ Crossfade_Vod     (optional third bus for a
-//!   per-channel                                                DMCA-safe VOD/recording track)
-//!   null sink)
+//!  (or app stream    ├── module-loopback ──▶ Crossfade_Stream  ── remap-source "Crossfade Stream Mix"
+//!   moved into a     ├── module-loopback ──▶ Crossfade_Vod     ── remap-source "Crossfade VOD Mix"
+//!   per-channel      └── module-loopback ──▶ Crossfade_Mix<n>  ── remap-source, or a loopback
+//!   null sink)                                                    to another hardware output
 //! ```
 //!
-//! Every loopback shows up as a sink-input owned by the module we loaded, so
-//! per-channel/per-mix volume and mute map to plain sink-input operations.
+//! A mix is either a hardware output (a loopback from its bus to a sink,
+//! carrying the master level) or a virtual microphone (a remap-source over
+//! its bus; the master level is folded into every send). Every loopback
+//! shows up as a sink-input owned by the module we loaded, so per-channel/
+//! per-mix volume and mute map to plain sink-input operations.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use gtk::glib;
@@ -31,16 +34,11 @@ use pulse::sample::{Format, Spec};
 use pulse::stream::{FlagSet as StreamFlagSet, PeekResult, Stream};
 use pulse::volume::{ChannelVolumes, Volume};
 
-use super::{is_elgato_wave, is_wave_xlr, AudioEvent, LevelTarget, Mix, SinkEntry, SourceEntry};
-use crate::config::{self, Assignment, ChannelConfig, Config, MasterConfig};
+use super::{is_elgato_wave, is_wave_xlr, AudioEvent, LevelTarget, MixId, SinkEntry, SourceEntry};
+use crate::config::{self, Assignment, Config, MixConfig, MixKind};
 use crate::fx::{self, FxEvent, FxManager};
 use crate::lv2;
 
-pub const MONITOR_SINK: &str = "Crossfade_Monitor";
-pub const STREAM_SINK: &str = "Crossfade_Stream";
-pub const STREAM_MIC: &str = "Crossfade_StreamMic";
-pub const VOD_SINK: &str = "Crossfade_Vod";
-pub const VOD_MIC: &str = "Crossfade_VodMic";
 const OWN_PREFIX: &str = "Crossfade_";
 /// Pre-rename (OpenWave) server prefix, still reaped by the startup cleanup
 /// so leftovers from a crashed pre-0.8 session can't linger. Remove after a
@@ -51,6 +49,37 @@ const INVALID_INDEX: u32 = u32::MAX;
 
 pub fn channel_sink_name(id: u64) -> String {
     format!("{OWN_PREFIX}Ch{id}")
+}
+
+/// Null sink a mix is summed on. The built-in mixes keep the names they had
+/// before mixes became user-defined, so OBS scenes and Discord settings that
+/// point at them survive the upgrade.
+fn bus_sink_name(mix: MixId) -> String {
+    match mix {
+        MixId::MONITOR => format!("{OWN_PREFIX}Monitor"),
+        MixId::STREAM => format!("{OWN_PREFIX}Stream"),
+        MixId::VOD => format!("{OWN_PREFIX}Vod"),
+        MixId(n) => format!("{OWN_PREFIX}Mix{n}"),
+    }
+}
+
+/// Capture device exposing a microphone mix ("Crossfade Stream Mix").
+fn mic_source_name(mix: MixId) -> String {
+    format!("{}Mic", bus_sink_name(mix))
+}
+
+fn bus_monitor(mix: MixId) -> String {
+    format!("{}.monitor", bus_sink_name(mix))
+}
+
+/// Mix part of stream names ("Crossfade ch3 stream", "Crossfade meter
+/// mix4"): unique and stable per mix, as the restore opt-outs require. The
+/// built-in mixes keep their historical names.
+fn mix_tag(mix: MixId) -> String {
+    match mix {
+        MixId::MONITOR | MixId::STREAM | MixId::VOD => mix.key(),
+        MixId(n) => format!("mix{n}"),
+    }
 }
 
 /// Description of a channel's own sink ("Crossfade: <name>").
@@ -85,9 +114,11 @@ fn loopback_args(source: &str, sink: &str, tag: &str) -> String {
 /// Addresses one managed loopback, for the fast post-load volume apply.
 #[derive(Clone, Copy)]
 enum LoopbackRef {
-    Mix(u64, Mix),
+    /// A channel's send into a mix.
+    Send(u64, MixId),
     Input(u64),
-    MonitorOut,
+    /// A hardware-output mix's loopback to its device.
+    Out(MixId),
 }
 
 #[derive(Clone, Debug)]
@@ -156,41 +187,28 @@ struct ChannelRuntime {
     /// Configured capture source that is not on the server yet; the channel
     /// is wired as soon as it appears (USB devices enumerate late at login).
     pending_source: Option<String>,
-    monitor_loop: Loopback,
-    stream_loop: Loopback,
-    vod_loop: Loopback,
+    /// What the channel's sends record from once it is wired (its input, or
+    /// the FX chain's output); mixes created later add their send from it.
+    wired_source: Option<String>,
+    /// One send per mix.
+    sends: BTreeMap<MixId, Loopback>,
 }
 
-impl ChannelRuntime {
-    fn mix_loop(&self, mix: Mix) -> &Loopback {
-        match mix {
-            Mix::Monitor => &self.monitor_loop,
-            Mix::Stream => &self.stream_loop,
-            Mix::Vod => &self.vod_loop,
-        }
-    }
-
-    fn mix_loop_mut(&mut self, mix: Mix) -> &mut Loopback {
-        match mix {
-            Mix::Monitor => &mut self.monitor_loop,
-            Mix::Stream => &mut self.stream_loop,
-            Mix::Vod => &mut self.vod_loop,
-        }
-    }
-}
-
-/// Effective volume and mute of one channel's send into a mix (the stream
-/// and VOD sends fold their master level in, since those buses have no
-/// master loopback of their own).
-fn mix_levels(c: &ChannelConfig, m: &MasterConfig, mix: Mix) -> (f64, bool) {
-    match mix {
-        Mix::Monitor => (c.monitor_volume, c.monitor_muted),
-        Mix::Stream => (
-            c.stream_volume * m.stream_volume,
-            c.stream_muted || m.stream_muted,
-        ),
-        Mix::Vod => (c.vod_volume * m.vod_volume, c.vod_muted || m.vod_muted),
-    }
+/// Server state of one mix bus.
+#[derive(Default)]
+struct MixRuntime {
+    /// The bus's null sink; `None` while its load is in flight.
+    bus_module: Option<u32>,
+    /// The remap-source of a microphone mix.
+    mic_module: Option<u32>,
+    /// Description the microphone was created with; a rename recreates it.
+    mic_desc: String,
+    /// A microphone load is in flight.
+    mic_pending: bool,
+    /// A hardware-output mix's loopback to its device.
+    out: Loopback,
+    out_generation: u64,
+    out_pending: bool,
 }
 
 #[derive(Default)]
@@ -210,19 +228,16 @@ struct Inner {
     default_source: Option<String>,
     /// Per-channel runtime state, keyed by the channel's stable config id.
     channels: HashMap<u64, ChannelRuntime>,
-    /// Modules making up the optional VOD bus (null sink + remap-source),
-    /// tracked separately so disabling the mix can unload exactly these.
-    vod_modules: Vec<u32>,
+    /// Per-mix runtime state; an entry exists from the moment its bus is
+    /// requested until the mix is torn down.
+    mixes: BTreeMap<MixId, MixRuntime>,
     /// Effect helper processes (filter chains, Carla racks).
     fx: FxManager,
-    monitor_out: Loopback,
-    monitor_out_generation: u64,
-    monitor_out_pending: bool,
-    /// Suppresses monitor-out creation while capture wiring is settling.
-    /// The Wave XLR's firmware delivers a silent mic when its playback
-    /// stream is opened before its capture stream, so capture must come up
-    /// first; see check_pending_sources / source_channels_settled.
-    monitor_out_deferred: bool,
+    /// Suppresses hardware-output loopbacks while capture wiring is
+    /// settling. The Wave XLR's firmware delivers a silent mic when its
+    /// playback stream is opened before its capture stream, so capture must
+    /// come up first; see check_pending_sources / source_channels_settled.
+    outputs_deferred: bool,
     peaks: HashMap<LevelTarget, Rc<RefCell<Stream>>>,
     refresh_queued: bool,
 }
@@ -302,11 +317,9 @@ impl PulseManager {
             inner.shutting_down = false;
             inner.owned_modules.clear();
             inner.channels.clear();
-            inner.vod_modules.clear();
+            inner.mixes.clear();
             inner.fx.shutdown_all();
-            inner.monitor_out = Loopback::default();
-            inner.monitor_out_pending = false;
-            inner.monitor_out_deferred = false;
+            inner.outputs_deferred = false;
             for (_, s) in inner.peaks.drain() {
                 Self::drop_peak(&s);
             }
@@ -354,44 +367,34 @@ impl PulseManager {
         Self::rebuild_channel_inner(&self.inner, id);
     }
 
-    pub fn apply_channel_mix(&self, id: u64, mix: Mix) {
+    pub fn apply_channel_mix(&self, id: u64, mix: MixId) {
         Self::apply_channel_mix_inner(&self.inner, id, mix);
     }
 
-    pub fn apply_master_monitor(&self) {
-        Self::apply_master_monitor_inner(&self.inner);
+    /// Apply a mix's master level: on its device loopback for a hardware
+    /// output, folded into every send for a microphone mix.
+    pub fn apply_master(&self, mix: MixId) {
+        Self::apply_master_inner(&self.inner, mix);
     }
 
-    pub fn apply_master_stream(&self) {
-        for id in self.channel_ids() {
-            Self::apply_channel_mix_inner(&self.inner, id, Mix::Stream);
-        }
+    /// Bring the server in line with `config.mixes`: create the bus,
+    /// microphone, meter and every channel's send of a new mix, tear down
+    /// removed ones, and swap the output stage of a mix whose kind or name
+    /// changed — without touching any other mix, so editing mixes never
+    /// interrupts audio elsewhere.
+    pub fn apply_mixes(&self) {
+        Self::reconcile_mixes(&self.inner);
     }
 
-    pub fn apply_master_vod(&self) {
-        for id in self.channel_ids() {
-            Self::apply_channel_mix_inner(&self.inner, id, Mix::Vod);
-        }
+    /// Route a hardware-output mix to its configured (or the default) sink.
+    pub fn setup_mix_output(&self, mix: MixId) {
+        Self::setup_mix_output_inner(&self.inner, mix);
     }
 
-    fn channel_ids(&self) -> Vec<u64> {
-        let inner = self.inner.borrow();
-        let cfg = inner.config.borrow();
-        cfg.channels.iter().map(|c| c.id).collect()
-    }
-
-    /// Bring the server state in line with `config.vod_mix_enabled`: create
-    /// or tear down the VOD bus, its "Crossfade VOD Mix" capture device, its
-    /// master meter and every channel's send into it — without touching the
-    /// monitor/stream wiring, so toggling the preference never interrupts
-    /// audio.
-    pub fn apply_vod_mix(&self) {
-        Self::apply_vod_mix_inner(&self.inner);
-    }
-
-    /// Route the monitor mix to the configured (or default) hardware sink.
-    pub fn setup_monitor_output(&self) {
-        Self::setup_monitor_output_inner(&self.inner);
+    /// How many microphone mixes the platform can expose (`None` = no
+    /// limit beyond `MAX_MIXES`).
+    pub fn max_virtual_mics(&self) -> Option<usize> {
+        None
     }
 
     /// Push a control-port value into a channel's running filter chain
@@ -547,7 +550,34 @@ impl PulseManager {
 
     /// Device name of the "Crossfade Stream Mix" microphone.
     pub fn stream_mic(&self) -> Option<String> {
-        Some(STREAM_MIC.to_string())
+        self.mix_mic(MixId::STREAM)
+    }
+
+    /// Device name of a microphone mix's capture device.
+    pub fn mix_mic(&self, mix: MixId) -> Option<String> {
+        let inner = self.inner.borrow();
+        let cfg = inner.config.borrow();
+        cfg.mix(mix)
+            .filter(|m| !m.is_output())
+            .map(|_| mic_source_name(mix))
+    }
+
+    /// Where a mix can be found: the microphone name other apps show for a
+    /// microphone mix, the device it plays on for a hardware output.
+    pub fn mix_device_label(&self, mix: MixId) -> String {
+        let inner = self.inner.borrow();
+        let cfg = inner.config.borrow();
+        let Some(m) = cfg.mix(mix) else {
+            return String::new();
+        };
+        match &m.kind {
+            MixKind::VirtualMic => m.mic_description(),
+            MixKind::Output { device } => device
+                .as_ref()
+                .and_then(|d| inner.sinks.iter().find(|(_, e)| &e.name == d))
+                .map(|(_, e)| e.description.clone())
+                .unwrap_or_else(|| "System default output".to_string()),
+        }
     }
 
     pub fn set_default_sink(&self, name: &str) {
@@ -783,50 +813,98 @@ impl PulseManager {
         });
     }
 
+    /// Create every configured mix bus; once all of them are up the
+    /// manager is ready and the channels are wired.
     fn create_virtual_sinks(rc: &Rc<RefCell<Inner>>) {
-        let Some(mut intro) = Self::introspect(rc) else {
-            return;
-        };
-        let vod = rc.borrow().config.borrow().vod_mix_enabled;
-        // The buses deliberately are NOT called "Virtual … Mix": they show up
-        // in speaker lists, and the name users should look for — the
-        // "Crossfade Stream Mix" microphone — belongs to the remap-source
-        // created in `create_stream_mic`.
-        let mut buses = vec![
-            (MONITOR_SINK, "Crossfade Monitor Bus", "audio-headphones"),
-            (STREAM_SINK, "Crossfade Stream Bus", "audio-input-microphone"),
-        ];
-        if vod {
-            buses.push((VOD_SINK, "Crossfade VOD Bus", "audio-input-microphone"));
-        }
-        let pending = Rc::new(Cell::new(buses.len()));
-        for (name, desc, icon) in buses {
-            let args = format!(
-                "sink_name={name} sink_properties='device.description=\"{desc}\" device.icon_name={icon}'"
-            );
-            let weak = Rc::downgrade(rc);
+        let mixes: Vec<MixConfig> = rc.borrow().config.borrow().mixes.clone();
+        let pending = Rc::new(Cell::new(mixes.len()));
+        for mix in mixes {
             let pending = pending.clone();
-            let _ = intro.load_module("module-null-sink", &args, move |idx| {
+            let weak = Rc::downgrade(rc);
+            let loaded = Self::create_bus(rc, &mix, move |ok| {
                 let Some(rc) = weak.upgrade() else {
                     return;
                 };
-                if idx == INVALID_INDEX {
+                if !ok {
                     Self::fail(&rc, "Could not create the virtual mix devices.");
                     return;
-                }
-                {
-                    let mut inner = rc.borrow_mut();
-                    inner.owned_modules.insert(idx);
-                    if name == VOD_SINK {
-                        inner.vod_modules.push(idx);
-                    }
                 }
                 pending.set(pending.get().saturating_sub(1));
                 if pending.get() == 0 {
                     Self::finish_bootstrap(&rc);
                 }
             });
+            if !loaded {
+                Self::fail(rc, "Could not create the virtual mix devices.");
+                return;
+            }
         }
+    }
+
+    /// Load a mix's null sink and register its runtime entry. `done` gets
+    /// whether the bus is up (false also when the mix was removed while
+    /// the load was in flight). Returns false if the request could not be
+    /// sent at all.
+    fn create_bus(
+        rc: &Rc<RefCell<Inner>>,
+        mix: &MixConfig,
+        done: impl FnOnce(bool) + 'static,
+    ) -> bool {
+        let Some(mut intro) = Self::introspect(rc) else {
+            return false;
+        };
+        let id = mix.id;
+        rc.borrow_mut().mixes.entry(id).or_default();
+        // The buses deliberately are NOT called "… Mix": they show up in
+        // speaker lists, and the name users should look for — the
+        // "Crossfade Stream Mix" microphone — belongs to the remap-source.
+        let icon = if mix.is_output() {
+            "audio-headphones"
+        } else {
+            "audio-input-microphone"
+        };
+        let args = format!(
+            "sink_name={} sink_properties='device.description=\"Crossfade {} Bus\" device.icon_name={icon}'",
+            bus_sink_name(id),
+            sanitize_desc(mix.short_label()),
+        );
+        let weak = Rc::downgrade(rc);
+        // The loader takes an FnMut; it is only ever called once.
+        let mut done = Some(done);
+        let _ = intro.load_module("module-null-sink", &args, move |idx| {
+            let Some(rc) = weak.upgrade() else {
+                return;
+            };
+            let Some(done) = done.take() else {
+                return;
+            };
+            if idx == INVALID_INDEX {
+                rc.borrow_mut().mixes.remove(&id);
+                done(false);
+                return;
+            }
+            let stale = {
+                let mut inner = rc.borrow_mut();
+                let wanted = inner.config.borrow().mix(id).is_some() && !inner.shutting_down;
+                match inner.mixes.get_mut(&id) {
+                    Some(rt) if wanted => {
+                        rt.bus_module = Some(idx);
+                        inner.owned_modules.insert(idx);
+                        false
+                    }
+                    _ => true,
+                }
+            };
+            if stale {
+                if let Some(mut intro) = Self::introspect(&rc) {
+                    let _ = intro.unload_module(idx, |_| {});
+                }
+                done(false);
+                return;
+            }
+            done(true);
+        });
+        true
     }
 
     fn finish_bootstrap(rc: &Rc<RefCell<Inner>>) {
@@ -836,16 +914,16 @@ impl PulseManager {
                 return;
             }
             inner.ready = true;
-            // Hold back the monitor-out playback until the capture loopbacks
-            // are up (capture-before-playback; see monitor_out_deferred).
-            inner.monitor_out_deferred = true;
+            // Hold back the device loopbacks until the capture loopbacks are
+            // up (capture-before-playback; see outputs_deferred).
+            inner.outputs_deferred = true;
         }
-        Self::monitor_out_defer_timeout(rc);
+        Self::outputs_defer_timeout(rc);
         Self::emit(rc, AudioEvent::Ready);
-        let vod = rc.borrow().config.borrow().vod_mix_enabled;
-        Self::create_mix_mic(rc, STREAM_SINK, STREAM_MIC, "Crossfade Stream Mix");
-        if vod {
-            Self::create_mix_mic(rc, VOD_SINK, VOD_MIC, "Crossfade VOD Mix");
+        let mixes: Vec<MixId> = rc.borrow().mixes.keys().copied().collect();
+        for mix in mixes {
+            Self::mix_endpoint(rc, mix);
+            Self::create_peak(rc, LevelTarget::Mix(mix), &bus_monitor(mix));
         }
         let ids: Vec<u64> = {
             let inner = rc.borrow();
@@ -855,47 +933,262 @@ impl PulseManager {
         for id in ids {
             Self::rebuild_channel_inner(rc, id);
         }
-        Self::create_peak(rc, LevelTarget::MonitorMix, &format!("{MONITOR_SINK}.monitor"));
-        Self::create_peak(rc, LevelTarget::StreamMix, &format!("{STREAM_SINK}.monitor"));
-        if vod {
-            Self::create_peak(rc, LevelTarget::VodMix, &format!("{VOD_SINK}.monitor"));
+        Self::schedule_refresh(rc);
+    }
+
+    /// Make the server's mixes match the config (see `apply_mixes`).
+    fn reconcile_mixes(rc: &Rc<RefCell<Inner>>) {
+        enum Step {
+            Create(MixConfig),
+            Remove(MixId),
+            /// Kind or name changed: rebuild the output stage.
+            Endpoint(MixId),
+        }
+        let steps: Vec<Step> = {
+            let inner = rc.borrow();
+            if !inner.ready || inner.shutting_down {
+                // Before the bootstrap the config alone decides what gets
+                // created, so there is nothing to reconcile yet.
+                return;
+            }
+            let cfg = inner.config.borrow();
+            let mut steps: Vec<Step> = inner
+                .mixes
+                .keys()
+                .filter(|id| cfg.mix(**id).is_none())
+                .map(|id| Step::Remove(*id))
+                .collect();
+            for m in &cfg.mixes {
+                match inner.mixes.get(&m.id) {
+                    None => steps.push(Step::Create(m.clone())),
+                    Some(rt) if rt.bus_module.is_some() => {
+                        let stale_mic = match m.kind {
+                            MixKind::VirtualMic => {
+                                rt.out.module.is_some()
+                                    || (!rt.mic_pending
+                                        && (rt.mic_module.is_none()
+                                            || rt.mic_desc != m.mic_description()))
+                            }
+                            MixKind::Output { .. } => rt.mic_module.is_some(),
+                        };
+                        if stale_mic {
+                            steps.push(Step::Endpoint(m.id));
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            steps
+        };
+        for step in steps {
+            match step {
+                Step::Remove(id) => Self::teardown_mix(rc, id),
+                Step::Endpoint(id) => Self::mix_endpoint(rc, id),
+                Step::Create(mix) => {
+                    let weak = Rc::downgrade(rc);
+                    let id = mix.id;
+                    Self::create_bus(rc, &mix, move |ok| {
+                        let Some(rc) = weak.upgrade() else {
+                            return;
+                        };
+                        if ok {
+                            Self::mix_bus_ready(&rc, id);
+                        }
+                    });
+                }
+            }
         }
         Self::schedule_refresh(rc);
     }
 
-    /// Expose a mix bus as a real capture device ("Crossfade Stream Mix" /
-    /// "Crossfade VOD Mix") so applications that hide monitor sources —
-    /// Discord, most WebRTC apps — can select it as their microphone.
-    fn create_mix_mic(rc: &Rc<RefCell<Inner>>, bus: &str, source_name: &str, desc: &str) {
+    /// A mix created at runtime got its bus: add its output stage, meter
+    /// and every wired channel's send. Parked channels pick their send up
+    /// when they wire; `target` is set eagerly by create_send, so a send
+    /// whose load is still in flight is not created twice.
+    fn mix_bus_ready(rc: &Rc<RefCell<Inner>>, mix: MixId) {
+        Self::mix_endpoint(rc, mix);
+        Self::create_peak(rc, LevelTarget::Mix(mix), &bus_monitor(mix));
+        let wired: Vec<(u64, u64, String)> = {
+            let inner = rc.borrow();
+            inner
+                .channels
+                .iter()
+                .filter_map(|(&id, rt)| {
+                    let source = rt.wired_source.as_ref()?;
+                    let missing = rt
+                        .sends
+                        .get(&mix)
+                        .is_none_or(|l| l.module.is_none() && l.target.is_empty());
+                    missing.then(|| (id, rt.generation, source.clone()))
+                })
+                .collect()
+        };
+        for (id, generation, source) in wired {
+            Self::create_send(rc, id, generation, &source, mix);
+        }
+        Self::schedule_refresh(rc);
+    }
+
+    /// Unload everything belonging to a mix that left the config: its bus,
+    /// microphone or device loopback, meter and every channel's send.
+    fn teardown_mix(rc: &Rc<RefCell<Inner>>, mix: MixId) {
+        let to_unload = {
+            let mut inner = rc.borrow_mut();
+            let mut mods: Vec<u32> = Vec::new();
+            for rt in inner.channels.values_mut() {
+                if let Some(l) = rt.sends.remove(&mix)
+                    && let Some(m) = l.module
+                {
+                    mods.push(m);
+                }
+            }
+            if let Some(rt) = inner.mixes.remove(&mix) {
+                mods.extend([rt.out.module, rt.mic_module, rt.bus_module].into_iter().flatten());
+            }
+            for m in &mods {
+                inner.owned_modules.remove(m);
+            }
+            if let Some(s) = inner.peaks.remove(&LevelTarget::Mix(mix)) {
+                Self::drop_peak(&s);
+            }
+            mods
+        };
+        Self::emit(rc, AudioEvent::Level(LevelTarget::Mix(mix), vec![0.0]));
+        if let Some(mut intro) = Self::introspect(rc) {
+            for m in to_unload {
+                let _ = intro.unload_module(m, |_| {});
+            }
+        }
+    }
+
+    /// Give a mix the output stage its kind asks for, removing the other
+    /// one: a microphone (recreated when the mix was renamed), or a device
+    /// loopback — which finish_refresh creates once outputs are no longer
+    /// deferred.
+    fn mix_endpoint(rc: &Rc<RefCell<Inner>>, mix: MixId) {
+        let (kind, desc, to_unload) = {
+            let mut inner = rc.borrow_mut();
+            let Some(m) = inner.config.borrow().mix(mix).cloned() else {
+                return;
+            };
+            let mut to_unload = Vec::new();
+            let Some(rt) = inner.mixes.get_mut(&mix) else {
+                return;
+            };
+            let desc = m.mic_description();
+            match m.kind {
+                MixKind::VirtualMic => {
+                    rt.out_generation += 1;
+                    rt.out_pending = false;
+                    to_unload.extend(rt.out.module.take());
+                    rt.out = Loopback::default();
+                    if rt.mic_desc != desc || rt.mic_module.is_none() {
+                        to_unload.extend(rt.mic_module.take());
+                    }
+                }
+                MixKind::Output { .. } => {
+                    to_unload.extend(rt.mic_module.take());
+                    rt.mic_desc.clear();
+                }
+            }
+            for m in &to_unload {
+                inner.owned_modules.remove(m);
+            }
+            (m.kind, desc, to_unload)
+        };
+        if let Some(mut intro) = Self::introspect(rc) {
+            for m in to_unload {
+                let _ = intro.unload_module(m, |_| {});
+            }
+        }
+        match kind {
+            MixKind::VirtualMic => {
+                let missing = rc
+                    .borrow()
+                    .mixes
+                    .get(&mix)
+                    .is_some_and(|rt| rt.mic_module.is_none() && !rt.mic_pending);
+                if missing {
+                    Self::create_mix_mic(rc, mix, &desc);
+                }
+            }
+            MixKind::Output { .. } => Self::schedule_refresh(rc),
+        }
+    }
+
+    /// Expose a mix bus as a real capture device ("Crossfade Stream Mix")
+    /// so applications that hide monitor sources — Discord, most WebRTC
+    /// apps — can select it as their microphone.
+    fn create_mix_mic(rc: &Rc<RefCell<Inner>>, mix: MixId, desc: &str) {
         let Some(mut intro) = Self::introspect(rc) else {
             return;
         };
+        let desc = sanitize_desc(desc);
         let args = format!(
-            "master={bus}.monitor source_name={source_name} \
-             source_properties='device.description=\"{desc}\" device.icon_name=audio-input-microphone'"
+            "master={} source_name={} \
+             source_properties='device.description=\"{desc}\" device.icon_name=audio-input-microphone'",
+            bus_monitor(mix),
+            mic_source_name(mix),
         );
+        if let Some(rt) = rc.borrow_mut().mixes.get_mut(&mix) {
+            rt.mic_pending = true;
+        }
         let weak = Rc::downgrade(rc);
-        let vod = source_name == VOD_MIC;
         let _ = intro.load_module("module-remap-source", &args, move |idx| {
             let Some(rc) = weak.upgrade() else {
                 return;
             };
             if idx == INVALID_INDEX {
+                if let Some(rt) = rc.borrow_mut().mixes.get_mut(&mix) {
+                    rt.mic_pending = false;
+                }
                 return;
             }
-            let mut inner = rc.borrow_mut();
-            inner.owned_modules.insert(idx);
-            if vod {
-                inner.vod_modules.push(idx);
+            let keep = {
+                let mut inner = rc.borrow_mut();
+                let wanted = !inner.shutting_down
+                    && inner
+                        .config
+                        .borrow()
+                        .mix(mix)
+                        .is_some_and(|m| !m.is_output() && m.mic_description() == desc);
+                match inner.mixes.get_mut(&mix) {
+                    Some(rt) => {
+                        rt.mic_pending = false;
+                        let keep = wanted && rt.mic_module.is_none();
+                        if keep {
+                            rt.mic_module = Some(idx);
+                            rt.mic_desc = desc.clone();
+                            inner.owned_modules.insert(idx);
+                        }
+                        keep
+                    }
+                    None => false,
+                }
+            };
+            if !keep {
+                Self::unload_stale(&rc, idx);
+                // The mix changed while this load was in flight.
+                Self::reconcile_mixes(&rc);
             }
         });
     }
 
-    /// Safety valve for `monitor_out_deferred`: never leave the user without
+    /// Unload a module whose load callback found it no longer wanted.
+    fn unload_stale(rc: &Rc<RefCell<Inner>>, idx: u32) {
+        if idx == INVALID_INDEX {
+            return;
+        }
+        if let Some(mut intro) = Self::introspect(rc) {
+            let _ = intro.unload_module(idx, |_| {});
+        }
+    }
+
+    /// Safety valve for `outputs_deferred`: never leave the user without
     /// monitor audio when capture wiring stalls (device absent, slow FX
     /// spawn, LV2 warm-up). A stale timeout can at worst clear a later
-    /// deferral early, which merely restores today's playback-first order.
-    fn monitor_out_defer_timeout(rc: &Rc<RefCell<Inner>>) {
+    /// deferral early, which merely restores the playback-first order.
+    fn outputs_defer_timeout(rc: &Rc<RefCell<Inner>>) {
         let weak = Rc::downgrade(rc);
         glib::timeout_add_local_once(std::time::Duration::from_secs(8), move || {
             let Some(rc) = weak.upgrade() else {
@@ -903,7 +1196,7 @@ impl PulseManager {
             };
             let expired = {
                 let mut inner = rc.borrow_mut();
-                std::mem::replace(&mut inner.monitor_out_deferred, false)
+                std::mem::replace(&mut inner.outputs_deferred, false)
             };
             if expired {
                 Self::schedule_refresh(&rc);
@@ -1079,26 +1372,38 @@ impl PulseManager {
         Self::match_pending_loopbacks(rc);
         Self::reconcile_apps(rc);
         Self::check_pending_wires(rc);
-        let action = {
+        let outputs: Vec<MixId> = {
             let mut inner = rc.borrow_mut();
-            if inner.monitor_out_deferred && Self::source_channels_settled(&inner) {
-                inner.monitor_out_deferred = false;
+            if inner.outputs_deferred && Self::source_channels_settled(&inner) {
+                inner.outputs_deferred = false;
             }
-            let usable =
-                inner.ready && !inner.monitor_out_pending && !inner.monitor_out_deferred;
-            // Also re-run setup when the configured monitor device appeared
-            // after monitor-out fell back to another sink.
-            let retarget = || {
+            if !inner.ready || inner.outputs_deferred {
+                Vec::new()
+            } else {
                 let cfg = inner.config.borrow();
-                cfg.master.monitor_device.as_ref().is_some_and(|d| {
-                    *d != inner.monitor_out.target
-                        && inner.sinks.iter().any(|(_, e)| &e.name == d)
-                })
-            };
-            usable && (inner.monitor_out.module.is_none() || retarget())
+                cfg.mixes
+                    .iter()
+                    .filter_map(|m| {
+                        let MixKind::Output { device } = &m.kind else {
+                            return None;
+                        };
+                        let rt = inner.mixes.get(&m.id)?;
+                        if rt.bus_module.is_none() || rt.out_pending {
+                            return None;
+                        }
+                        // Also re-run setup when the configured device
+                        // appeared after the output fell back to another
+                        // sink.
+                        let retarget = device.as_ref().is_some_and(|d| {
+                            *d != rt.out.target && inner.sinks.iter().any(|(_, e)| &e.name == d)
+                        });
+                        (rt.out.module.is_none() || retarget).then_some(m.id)
+                    })
+                    .collect()
+            }
         };
-        if action {
-            Self::setup_monitor_output_inner(rc);
+        for mix in outputs {
+            Self::setup_mix_output_inner(rc, mix);
         }
         Self::emit(rc, AudioEvent::DevicesChanged);
     }
@@ -1113,17 +1418,18 @@ impl PulseManager {
             }
             inner.channels.get(&c.id).is_some_and(|rt| {
                 rt.pending_source.is_some()
-                    || rt.monitor_loop.sink_input.is_some()
                     || rt.input_loop.sink_input.is_some()
+                    || rt.sends.values().any(|l| l.sink_input.is_some())
             })
         })
     }
 
-    /// Wire channels parked on a capture device that has now appeared. If
-    /// the monitor output plays (or is configured to play) on the same card,
-    /// tear it down first and let the deferral logic recreate it once the
-    /// capture loopbacks run: the Wave's firmware delivers a silent mic
-    /// when its playback stream is opened before its capture stream.
+    /// Wire channels parked on a capture device that has now appeared. If a
+    /// hardware-output mix plays (or is configured to play) on the same
+    /// card, tear its loopback down first and let the deferral logic
+    /// recreate it once the capture loopbacks run: the Wave's firmware
+    /// delivers a silent mic when its playback stream is opened before its
+    /// capture stream.
     fn check_pending_sources(rc: &Rc<RefCell<Inner>>) {
         let (ready_ids, bounce) = {
             let inner = rc.borrow();
@@ -1143,44 +1449,65 @@ impl PulseManager {
                     }
                 }
             }
-            let bounce = !ids.is_empty() && inner.monitor_out.module.is_some() && {
-                let cfg = inner.config.borrow();
-                let configured = cfg.master.monitor_device.clone();
-                [Some(inner.monitor_out.target.clone()), configured]
+            let on_card = |t: &String| {
+                let tc = inner
+                    .sinks
                     .iter()
-                    .flatten()
-                    .any(|t| {
-                        let tc = inner
-                            .sinks
-                            .iter()
-                            .find(|(_, e)| &e.name == t)
-                            .and_then(|(_, e)| e.card);
-                        tc.is_some() && cards.contains(&tc)
+                    .find(|(_, e)| &e.name == t)
+                    .and_then(|(_, e)| e.card);
+                tc.is_some() && cards.contains(&tc)
+            };
+            let bounce: Vec<MixId> = if ids.is_empty() {
+                Vec::new()
+            } else {
+                let cfg = inner.config.borrow();
+                cfg.mixes
+                    .iter()
+                    .filter_map(|m| {
+                        let MixKind::Output { device } = &m.kind else {
+                            return None;
+                        };
+                        let rt = inner.mixes.get(&m.id)?;
+                        rt.out.module?;
+                        [Some(&rt.out.target), device.as_ref()]
+                            .into_iter()
+                            .flatten()
+                            .any(on_card)
+                            .then_some(m.id)
                     })
+                    .collect()
             };
             (ids, bounce)
         };
         if ready_ids.is_empty() {
             return;
         }
-        if bounce {
-            let old = {
+        if !bounce.is_empty() {
+            let old: Vec<u32> = {
                 let mut inner = rc.borrow_mut();
-                inner.monitor_out_generation += 1;
-                inner.monitor_out_deferred = true;
-                let m = inner.monitor_out.module.take();
-                if let Some(m) = m {
-                    inner.owned_modules.remove(&m);
+                inner.outputs_deferred = true;
+                let mut old = Vec::new();
+                for mix in bounce {
+                    let Some(rt) = inner.mixes.get_mut(&mix) else {
+                        continue;
+                    };
+                    rt.out_generation += 1;
+                    rt.out_pending = false;
+                    old.extend(rt.out.module.take());
+                    rt.out.sink_input = None;
+                    rt.out.source_output = None;
                 }
-                inner.monitor_out.sink_input = None;
-                inner.monitor_out.source_output = None;
-                m
+                for m in &old {
+                    inner.owned_modules.remove(m);
+                }
+                old
             };
-            Self::monitor_out_defer_timeout(rc);
-            if let Some(m) = old
-                && let Some(mut intro) = Self::introspect(rc) {
+            Self::outputs_defer_timeout(rc);
+            if let Some(mut intro) = Self::introspect(rc) {
+                for m in old {
                     let _ = intro.unload_module(m, |_| {});
                 }
+            }
         }
         for id in ready_ids {
             Self::rebuild_channel_inner(rc, id);
@@ -1194,7 +1521,8 @@ impl PulseManager {
     /// volumes right after creation; re-checking on every refresh converges
     /// back to our state because we only write on mismatch.
     fn match_pending_loopbacks(rc: &Rc<RefCell<Inner>>) {
-        let mut applies: Vec<(Option<u64>, Mix)> = Vec::new();
+        let mut applies: Vec<(u64, MixId)> = Vec::new();
+        let mut master_applies: Vec<MixId> = Vec::new();
         let mut input_applies: Vec<u64> = Vec::new();
         let mut moves = DriftMoves::default();
         {
@@ -1214,17 +1542,13 @@ impl PulseManager {
                 let Some(rt) = inner.channels.get_mut(&id) else {
                     continue;
                 };
-                for l in [
-                    &mut rt.monitor_loop,
-                    &mut rt.stream_loop,
-                    &mut rt.vod_loop,
-                    &mut rt.input_loop,
-                ] {
+                for l in rt.sends.values_mut().chain([&mut rt.input_loop]) {
                     Self::match_loopback(l, &by_module, &so_by_module);
                 }
             }
-            let mo = &mut inner.monitor_out;
-            Self::match_loopback(mo, &by_module, &so_by_module);
+            for rt in inner.mixes.values_mut() {
+                Self::match_loopback(&mut rt.out, &by_module, &so_by_module);
+            }
 
             // Detect drift between the server state and our desired state:
             // wrong volume/mute is re-applied, a loopback attached to the
@@ -1244,13 +1568,12 @@ impl PulseManager {
                 let Some(rt) = inner.channels.get(&c.id) else {
                     continue;
                 };
-                // The VOD loopback is a no-op default while the mix is
-                // disabled, so it can be checked unconditionally.
-                for mix in [Mix::Monitor, Mix::Stream, Mix::Vod] {
-                    let l = rt.mix_loop(mix);
-                    let (vol, mute) = mix_levels(c, &cfg.master, mix);
+                for (&mix, l) in &rt.sends {
+                    let Some((vol, mute)) = cfg.send_levels(c.id, mix) else {
+                        continue;
+                    };
                     Self::check_drift(&inner, l, vol, mute, &sink_names, &source_names, &mut moves)
-                        .then(|| applies.push((Some(c.id), mix)));
+                        .then(|| applies.push((c.id, mix)));
                 }
                 // The FX input loopback always runs at unity gain.
                 if Self::check_drift(
@@ -1265,16 +1588,21 @@ impl PulseManager {
                     input_applies.push(c.id);
                 }
             }
-            if Self::check_drift(
-                &inner,
-                &inner.monitor_out,
-                cfg.master.monitor_volume,
-                cfg.master.monitor_muted,
-                &sink_names,
-                &source_names,
-                &mut moves,
-            ) {
-                applies.push((None, Mix::Monitor));
+            for m in cfg.mixes.iter().filter(|m| m.is_output()) {
+                let Some(rt) = inner.mixes.get(&m.id) else {
+                    continue;
+                };
+                if Self::check_drift(
+                    &inner,
+                    &rt.out,
+                    m.volume,
+                    m.muted,
+                    &sink_names,
+                    &source_names,
+                    &mut moves,
+                ) {
+                    master_applies.push(m.id);
+                }
             }
         }
         if (!moves.sinks.is_empty() || !moves.sources.is_empty())
@@ -1287,10 +1615,10 @@ impl PulseManager {
                 }
             }
         for (id, mix) in applies {
-            match id {
-                Some(id) => Self::apply_channel_mix_inner(rc, id, mix),
-                None => Self::apply_master_monitor_inner(rc),
-            }
+            Self::apply_channel_mix_inner(rc, id, mix);
+        }
+        for mix in master_applies {
+            Self::apply_output_master(rc, mix);
         }
         for id in input_applies {
             Self::apply_input_loop_inner(rc, id);
@@ -1326,13 +1654,14 @@ impl PulseManager {
                 {
                     let mut inner = rc.borrow_mut();
                     let l = match which {
-                        LoopbackRef::Mix(id, mix) => {
-                            inner.channels.get_mut(&id).map(|rt| rt.mix_loop_mut(mix))
-                        }
+                        LoopbackRef::Send(id, mix) => inner
+                            .channels
+                            .get_mut(&id)
+                            .and_then(|rt| rt.sends.get_mut(&mix)),
                         LoopbackRef::Input(id) => {
                             inner.channels.get_mut(&id).map(|rt| &mut rt.input_loop)
                         }
-                        LoopbackRef::MonitorOut => Some(&mut inner.monitor_out),
+                        LoopbackRef::Out(mix) => inner.mixes.get_mut(&mix).map(|rt| &mut rt.out),
                     };
                     // The loopback may have been rebuilt meanwhile.
                     let Some(l) = l.filter(|l| l.module == Some(module)) else {
@@ -1342,9 +1671,9 @@ impl PulseManager {
                     l.channels = chans;
                 }
                 match which {
-                    LoopbackRef::Mix(id, mix) => Self::apply_channel_mix_inner(&rc, id, mix),
+                    LoopbackRef::Send(id, mix) => Self::apply_channel_mix_inner(&rc, id, mix),
                     LoopbackRef::Input(id) => Self::apply_input_loop_inner(&rc, id),
-                    LoopbackRef::MonitorOut => Self::apply_master_monitor_inner(&rc),
+                    LoopbackRef::Out(mix) => Self::apply_output_master(&rc, mix),
                 }
             }
         });
@@ -1518,18 +1847,13 @@ impl PulseManager {
             let generation_id = rt.generation;
             rt.pending_wire = None;
             rt.pending_source = None;
-            let mut to_unload = Vec::new();
-            for l in [
-                &mut rt.monitor_loop,
-                &mut rt.stream_loop,
-                &mut rt.vod_loop,
-                &mut rt.input_loop,
-            ] {
-                if let Some(m) = l.module.take() {
-                    to_unload.push(m);
-                }
-                *l = Loopback::default();
+            rt.wired_source = None;
+            let mut to_unload: Vec<u32> = rt.sends.values().filter_map(|l| l.module).collect();
+            rt.sends.clear();
+            if let Some(m) = rt.input_loop.module.take() {
+                to_unload.push(m);
             }
+            rt.input_loop = Loopback::default();
             if let Some(m) = rt.vstin_module.take() {
                 to_unload.push(m);
             }
@@ -1900,46 +2224,47 @@ impl PulseManager {
         });
     }
 
+    /// Wire a channel's sends into every mix bus that is up. Mixes whose bus
+    /// is still loading add the send from `wired_source` once it lands.
     fn create_channel_loopbacks(rc: &Rc<RefCell<Inner>>, id: u64, generation_id: u64, source: &str) {
-        let vod = rc.borrow().config.borrow().vod_mix_enabled;
-        for mix in [Mix::Monitor, Mix::Stream] {
-            Self::create_mix_loopback(rc, id, generation_id, source, mix);
-        }
-        if vod {
-            Self::create_mix_loopback(rc, id, generation_id, source, Mix::Vod);
+        let mixes: Vec<MixId> = {
+            let mut inner = rc.borrow_mut();
+            match inner.channels.get_mut(&id) {
+                Some(rt) if rt.generation == generation_id => {
+                    rt.wired_source = Some(source.to_string());
+                }
+                _ => return,
+            }
+            let cfg = inner.config.borrow();
+            cfg.mixes
+                .iter()
+                .filter(|m| {
+                    inner
+                        .mixes
+                        .get(&m.id)
+                        .is_some_and(|rt| rt.bus_module.is_some())
+                })
+                .map(|m| m.id)
+                .collect()
+        };
+        for mix in mixes {
+            Self::create_send(rc, id, generation_id, source, mix);
         }
     }
 
     /// One channel's send into one mix bus.
-    fn create_mix_loopback(
-        rc: &Rc<RefCell<Inner>>,
-        id: u64,
-        generation_id: u64,
-        source: &str,
-        mix: Mix,
-    ) {
+    fn create_send(rc: &Rc<RefCell<Inner>>, id: u64, generation_id: u64, source: &str, mix: MixId) {
         let Some(mut intro) = Self::introspect(rc) else {
             return;
         };
-        let sink = match mix {
-            Mix::Monitor => MONITOR_SINK,
-            Mix::Stream => STREAM_SINK,
-            Mix::Vod => VOD_SINK,
-        };
-        let tag = format!(
-            "Crossfade ch{id} {}",
-            match mix {
-                Mix::Monitor => "monitor",
-                Mix::Stream => "stream",
-                Mix::Vod => "vod",
-            }
-        );
-        let args = loopback_args(source, sink, &tag);
+        let sink = bus_sink_name(mix);
+        let tag = format!("Crossfade ch{id} {}", mix_tag(mix));
+        let args = loopback_args(source, &sink, &tag);
         // Mark the load as in flight (a non-empty target with no module):
-        // apply_vod_mix_inner uses this to avoid double-creating a send
-        // whose module callback has not landed yet.
+        // mix_bus_ready uses this to avoid double-creating a send whose
+        // module callback has not landed yet.
         if let Some(rt) = rc.borrow_mut().channels.get_mut(&id) {
-            rt.mix_loop_mut(mix).target = sink.to_string();
+            rt.sends.entry(mix).or_default().target = sink.clone();
         }
         let source = source.to_string();
         let weak = Rc::downgrade(rc);
@@ -1957,50 +2282,54 @@ impl PulseManager {
                     .get(&id)
                     .is_none_or(|rt| rt.generation != generation_id)
                     || inner.shutting_down
-                    // The VOD mix may have been disabled (and its bus
-                    // unloaded) while this load was in flight.
-                    || (mix == Mix::Vod && !inner.config.borrow().vod_mix_enabled)
+                    // The mix may have been removed (and its bus unloaded)
+                    // while this load was in flight.
+                    || !inner.mixes.contains_key(&mix)
             };
             if stale {
-                if let Some(mut intro) = Self::introspect(&rc) {
-                    let _ = intro.unload_module(idx, |_| {});
-                }
+                Self::unload_stale(&rc, idx);
                 return;
             }
             {
                 let mut inner = rc.borrow_mut();
                 inner.owned_modules.insert(idx);
                 if let Some(rt) = inner.channels.get_mut(&id) {
-                    *rt.mix_loop_mut(mix) = Loopback {
-                        module: Some(idx),
-                        target: sink.to_string(),
-                        source_target: source.clone(),
-                        ..Loopback::default()
-                    };
+                    rt.sends.insert(
+                        mix,
+                        Loopback {
+                            module: Some(idx),
+                            target: sink.clone(),
+                            source_target: source.clone(),
+                            ..Loopback::default()
+                        },
+                    );
                 }
             }
-            Self::apply_new_loopback(&rc, LoopbackRef::Mix(id, mix), idx);
+            Self::apply_new_loopback(&rc, LoopbackRef::Send(id, mix), idx);
             Self::schedule_refresh(&rc);
         });
     }
 
-    fn setup_monitor_output_inner(rc: &Rc<RefCell<Inner>>) {
+    /// (Re)create a hardware-output mix's loopback from its bus to the
+    /// configured sink, falling back to the default output while the
+    /// configured one is absent.
+    fn setup_mix_output_inner(rc: &Rc<RefCell<Inner>>, mix: MixId) {
         let (generation_id, old, target) = {
             let mut inner = rc.borrow_mut();
             if !inner.ready || inner.shutting_down {
                 return;
             }
-            inner.monitor_out_generation += 1;
-            inner.monitor_out_pending = false;
-            inner.monitor_out_deferred = false;
-            let old = inner.monitor_out.module.take();
-            if let Some(m) = old {
-                inner.owned_modules.remove(&m);
-            }
-            inner.monitor_out.sink_input = None;
-            inner.monitor_out.source_output = None;
-            let configured = inner.config.borrow().master.monitor_device.clone();
-            let target = configured
+            let device = match inner.config.borrow().mix(mix).map(|m| &m.kind) {
+                Some(MixKind::Output { device }) => Some(device.clone()),
+                _ => None,
+            };
+            // Not (or no longer) a hardware output.
+            let Some(device) = device else {
+                return;
+            };
+            // An explicit (re)route means the user wants to hear it now.
+            inner.outputs_deferred = false;
+            let target = device
                 .filter(|d| inner.sinks.iter().any(|(_, e)| &e.name == d))
                 .or_else(|| {
                     inner
@@ -2008,7 +2337,22 @@ impl PulseManager {
                         .clone()
                         .filter(|d| !d.starts_with(OWN_PREFIX))
                 });
-            (inner.monitor_out_generation, old, target)
+            let Some(rt) = inner.mixes.get_mut(&mix) else {
+                return;
+            };
+            if rt.bus_module.is_none() {
+                return;
+            }
+            rt.out_generation += 1;
+            rt.out_pending = false;
+            let old = rt.out.module.take();
+            rt.out.sink_input = None;
+            rt.out.source_output = None;
+            let generation_id = rt.out_generation;
+            if let Some(m) = old {
+                inner.owned_modules.remove(&m);
+            }
+            (generation_id, old, target)
         };
         let Some(mut intro) = Self::introspect(rc) else {
             return;
@@ -2019,12 +2363,11 @@ impl PulseManager {
         let Some(target) = target else {
             return;
         };
-        rc.borrow_mut().monitor_out_pending = true;
-        let args = loopback_args(
-            &format!("{MONITOR_SINK}.monitor"),
-            &target,
-            "Crossfade monitor-out",
-        );
+        if let Some(rt) = rc.borrow_mut().mixes.get_mut(&mix) {
+            rt.out_pending = true;
+        }
+        let tag = format!("Crossfade {}-out", mix_tag(mix));
+        let args = loopback_args(&bus_monitor(mix), &target, &tag);
         let weak = Rc::downgrade(rc);
         let _ = intro.load_module("module-loopback", &args, move |idx| {
             let Some(rc) = weak.upgrade() else {
@@ -2032,146 +2375,52 @@ impl PulseManager {
             };
             let stale = {
                 let mut inner = rc.borrow_mut();
-                inner.monitor_out_pending = false;
-                inner.monitor_out_generation != generation_id || inner.shutting_down
+                let shutting_down = inner.shutting_down;
+                match inner.mixes.get_mut(&mix) {
+                    Some(rt) => {
+                        rt.out_pending = false;
+                        rt.out_generation != generation_id || shutting_down
+                    }
+                    None => true,
+                }
             };
             if idx == INVALID_INDEX {
                 return;
             }
             if stale {
-                if let Some(mut intro) = Self::introspect(&rc) {
-                    let _ = intro.unload_module(idx, |_| {});
-                }
+                Self::unload_stale(&rc, idx);
                 return;
             }
             {
                 let mut inner = rc.borrow_mut();
                 inner.owned_modules.insert(idx);
-                inner.monitor_out = Loopback {
-                    module: Some(idx),
-                    target: target.clone(),
-                    source_target: format!("{MONITOR_SINK}.monitor"),
-                    ..Loopback::default()
-                };
+                if let Some(rt) = inner.mixes.get_mut(&mix) {
+                    rt.out = Loopback {
+                        module: Some(idx),
+                        target: target.clone(),
+                        source_target: bus_monitor(mix),
+                        ..Loopback::default()
+                    };
+                }
             }
-            Self::apply_new_loopback(&rc, LoopbackRef::MonitorOut, idx);
+            Self::apply_new_loopback(&rc, LoopbackRef::Out(mix), idx);
             Self::schedule_refresh(&rc);
         });
     }
 
-    fn apply_vod_mix_inner(rc: &Rc<RefCell<Inner>>) {
-        let (usable, enabled, active) = {
-            let inner = rc.borrow();
-            (
-                inner.ready && !inner.shutting_down,
-                inner.config.borrow().vod_mix_enabled,
-                !inner.vod_modules.is_empty(),
-            )
-        };
-        // Before the bootstrap the config flag alone decides what gets
-        // created, so there is nothing to reconcile yet.
-        if !usable || enabled == active {
-            return;
-        }
-        if !enabled {
-            let to_unload = {
-                let mut inner = rc.borrow_mut();
-                let mut mods: Vec<u32> = Vec::new();
-                for rt in inner.channels.values_mut() {
-                    if let Some(m) = rt.vod_loop.module.take() {
-                        mods.push(m);
-                    }
-                    rt.vod_loop = Loopback::default();
-                }
-                mods.append(&mut inner.vod_modules);
-                for m in &mods {
-                    inner.owned_modules.remove(m);
-                }
-                if let Some(s) = inner.peaks.remove(&LevelTarget::VodMix) {
-                    Self::drop_peak(&s);
-                }
-                mods
-            };
-            Self::emit(rc, AudioEvent::Level(LevelTarget::VodMix, vec![0.0]));
-            if let Some(mut intro) = Self::introspect(rc) {
-                for m in to_unload {
-                    let _ = intro.unload_module(m, |_| {});
-                }
-            }
-            return;
-        }
-        let Some(mut intro) = Self::introspect(rc) else {
-            return;
-        };
-        let args = format!(
-            "sink_name={VOD_SINK} sink_properties='device.description=\"Crossfade VOD Bus\" device.icon_name=audio-input-microphone'"
-        );
-        let weak = Rc::downgrade(rc);
-        let _ = intro.load_module("module-null-sink", &args, move |idx| {
-            let Some(rc) = weak.upgrade() else {
-                return;
-            };
-            if idx == INVALID_INDEX {
-                return;
-            }
-            let stale = {
-                let mut inner = rc.borrow_mut();
-                let stale =
-                    inner.shutting_down || !inner.config.borrow().vod_mix_enabled;
-                if !stale {
-                    inner.owned_modules.insert(idx);
-                    inner.vod_modules.push(idx);
-                }
-                stale
-            };
-            if stale {
-                if let Some(mut intro) = Self::introspect(&rc) {
-                    let _ = intro.unload_module(idx, |_| {});
-                }
-                return;
-            }
-            Self::create_mix_mic(&rc, VOD_SINK, VOD_MIC, "Crossfade VOD Mix");
-            Self::create_peak(&rc, LevelTarget::VodMix, &format!("{VOD_SINK}.monitor"));
-            // Add the VOD send to every channel that is already wired;
-            // parked/pending channels pick it up when they wire. `target` is
-            // set eagerly by create_mix_loopback, so a send whose module
-            // load is still in flight is not created twice.
-            let wired: Vec<(u64, u64, String)> = {
-                let inner = rc.borrow();
-                inner
-                    .channels
-                    .iter()
-                    .filter_map(|(&id, rt)| {
-                        let source = &rt.monitor_loop.source_target;
-                        (!source.is_empty()
-                            && rt.vod_loop.module.is_none()
-                            && rt.vod_loop.target.is_empty())
-                        .then(|| (id, rt.generation, source.clone()))
-                    })
-                    .collect()
-            };
-            for (id, generation, source) in wired {
-                Self::create_mix_loopback(&rc, id, generation, &source, Mix::Vod);
-            }
-            Self::schedule_refresh(&rc);
-        });
-    }
-
-    fn apply_channel_mix_inner(rc: &Rc<RefCell<Inner>>, id: u64, mix: Mix) {
+    fn apply_channel_mix_inner(rc: &Rc<RefCell<Inner>>, id: u64, mix: MixId) {
         let params = {
             let inner = rc.borrow();
             let cfg = inner.config.borrow();
-            let Some(c) = cfg.channel(id) else {
+            let Some((vol, mute)) = cfg.send_levels(id, mix) else {
                 return;
             };
             let Some(rt) = inner.channels.get(&id) else {
                 return;
             };
-            let l = rt.mix_loop(mix);
-            l.sink_input.map(|si| {
-                let (vol, mute) = mix_levels(c, &cfg.master, mix);
-                (si, l.channels, vol, mute)
-            })
+            rt.sends
+                .get(&mix)
+                .and_then(|l| l.sink_input.map(|si| (si, l.channels, vol, mute)))
         };
         let Some((si, chans, vol, mute)) = params else {
             return;
@@ -2184,21 +2433,37 @@ impl PulseManager {
         let _ = intro.set_sink_input_mute(si, mute, None);
     }
 
-    fn apply_master_monitor_inner(rc: &Rc<RefCell<Inner>>) {
+    fn apply_master_inner(rc: &Rc<RefCell<Inner>>, mix: MixId) {
+        let output = rc
+            .borrow()
+            .config
+            .borrow()
+            .mix(mix)
+            .map(MixConfig::is_output);
+        match output {
+            Some(true) => Self::apply_output_master(rc, mix),
+            Some(false) => {
+                let ids: Vec<u64> = rc.borrow().channels.keys().copied().collect();
+                for id in ids {
+                    Self::apply_channel_mix_inner(rc, id, mix);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Master level of a hardware-output mix, on its device loopback.
+    fn apply_output_master(rc: &Rc<RefCell<Inner>>, mix: MixId) {
         let params = {
             let inner = rc.borrow();
             let cfg = inner.config.borrow();
+            let Some(m) = cfg.mix(mix) else {
+                return;
+            };
             inner
-                .monitor_out
-                .sink_input
-                .map(|si| {
-                    (
-                        si,
-                        inner.monitor_out.channels,
-                        cfg.master.monitor_volume,
-                        cfg.master.monitor_muted,
-                    )
-                })
+                .mixes
+                .get(&mix)
+                .and_then(|rt| rt.out.sink_input.map(|si| (si, rt.out.channels, m.volume, m.muted)))
         };
         let Some((si, chans, vol, mute)) = params else {
             return;
@@ -2258,9 +2523,7 @@ impl PulseManager {
             // every meter onto the same source.
             let name = match target {
                 LevelTarget::Channel(i) => format!("Crossfade meter ch{i}"),
-                LevelTarget::MonitorMix => "Crossfade meter monitor".to_string(),
-                LevelTarget::StreamMix => "Crossfade meter stream".to_string(),
-                LevelTarget::VodMix => "Crossfade meter vod".to_string(),
+                LevelTarget::Mix(mix) => format!("Crossfade meter {}", mix_tag(mix)),
             };
             let mut props = Proplist::new().expect("proplist");
             let _ = props.set_str("media.name", &name);
