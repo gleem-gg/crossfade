@@ -39,21 +39,14 @@ pub struct MixDialogDeps {
     pub on_apply: Box<dyn Fn(MixRequest)>,
 }
 
+/// A round color choice. The selected one is drawn as a ring around a
+/// smaller dot (like GNOME Settings' accent colors): a flat toggle button's
+/// own checked background would hide behind the color.
 fn swatch(hex: &str) -> gtk::ToggleButton {
     let rgb = parse_color(Some(hex)).unwrap_or((128, 128, 128));
     let area = gtk::DrawingArea::new();
-    area.set_content_width(22);
-    area.set_content_height(22);
-    area.set_draw_func(move |_, cr, w, h| {
-        let (w, h) = (f64::from(w), f64::from(h));
-        cr.arc(w / 2.0, h / 2.0, w.min(h) / 2.0, 0.0, 2.0 * PI);
-        cr.set_source_rgb(
-            f64::from(rgb.0) / 255.0,
-            f64::from(rgb.1) / 255.0,
-            f64::from(rgb.2) / 255.0,
-        );
-        let _ = cr.fill();
-    });
+    area.set_content_width(26);
+    area.set_content_height(26);
     let btn = gtk::ToggleButton::builder()
         .child(&area)
         .valign(gtk::Align::Center)
@@ -61,6 +54,28 @@ fn swatch(hex: &str) -> gtk::ToggleButton {
         .build();
     btn.add_css_class("flat");
     btn.add_css_class("circular");
+    btn.add_css_class("mix-swatch");
+    let weak = btn.downgrade();
+    area.set_draw_func(move |_, cr, w, h| {
+        let selected = weak.upgrade().is_some_and(|b| b.is_active());
+        let (w, h) = (f64::from(w), f64::from(h));
+        let (cx, cy, r) = (w / 2.0, h / 2.0, w.min(h) / 2.0);
+        cr.set_source_rgb(
+            f64::from(rgb.0) / 255.0,
+            f64::from(rgb.1) / 255.0,
+            f64::from(rgb.2) / 255.0,
+        );
+        if selected {
+            cr.set_line_width(2.0);
+            cr.arc(cx, cy, r - 1.0, 0.0, 2.0 * PI);
+            let _ = cr.stroke();
+            cr.arc(cx, cy, r - 5.0, 0.0, 2.0 * PI);
+        } else {
+            cr.arc(cx, cy, r - 2.0, 0.0, 2.0 * PI);
+        }
+        let _ = cr.fill();
+    });
+    btn.connect_toggled(move |_| area.queue_draw());
     btn
 }
 

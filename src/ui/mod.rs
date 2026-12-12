@@ -64,6 +64,14 @@ const CSS: &str = r#"
 .mix-list row {
     padding: 6px 4px;
 }
+.mix-swatch {
+    padding: 2px;
+    min-width: 0;
+    min-height: 0;
+}
+.mix-swatch:checked {
+    background: none;
+}
 .mix-badge {
     border-radius: 9999px;
     min-width: 32px;
