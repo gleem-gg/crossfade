@@ -24,6 +24,10 @@ const RESET_WAIT: Duration = Duration::from_secs(5);
 const BOOTLOADER_WAIT: Duration = Duration::from_secs(5);
 /// How long the runtime firmware may take to come back from the bootloader.
 const RETURN_WAIT: Duration = Duration::from_secs(10);
+/// How long a freshly enumerated device's node may stay inaccessible: udev
+/// grants the logged-in user access only after the node exists (observed:
+/// the bootloader's node was still root-only 0.4 s after it appeared).
+const OPEN_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(100);
 
 /// The device currently enumerated on a port.
@@ -213,6 +217,8 @@ const fn ioc(dir: u32, nr: u32, size: usize) -> u32 {
 const USBDEVFS_RESET: u32 = ioc(0, 20, 0);
 /// `_IOWR('U', 0, struct usbdevfs_ctrltransfer)`
 const USBDEVFS_CONTROL: u32 = ioc(3, 0, std::mem::size_of::<CtrlTransfer>());
+/// `_IOR('U', 15, unsigned int)`
+const USBDEVFS_CLAIMINTERFACE: u32 = ioc(2, 15, std::mem::size_of::<libc::c_uint>());
 
 /// DFU class request DETACH, host-to-device, class, recipient interface.
 const DFU_DETACH: u8 = 0x00;
@@ -222,14 +228,28 @@ const REQ_CLASS_INTERFACE_OUT: u8 = 0x21;
 pub struct UsbFs;
 
 impl UsbFs {
-    fn ioctl(node: &Path, request: u32, arg: *mut libc::c_void) -> io::Result<()> {
+    /// Open a device node, waiting out udev: right after enumeration the
+    /// node can exist before the user has been granted access to it.
+    fn open(node: &Path) -> io::Result<std::fs::File> {
+        let start = std::time::Instant::now();
+        loop {
+            match std::fs::OpenOptions::new().read(true).write(true).open(node) {
+                Err(e)
+                    if e.kind() == io::ErrorKind::PermissionDenied
+                        && start.elapsed() < OPEN_WAIT =>
+                {
+                    std::thread::sleep(POLL);
+                }
+                r => return r,
+            }
+        }
+    }
+
+    fn ioctl(file: &std::fs::File, request: u32, arg: *mut libc::c_void) -> io::Result<()> {
         use std::os::fd::AsRawFd;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(node)?;
-        // SAFETY: `request` is a usbfs ioctl whose argument is either unused
-        // (RESET) or a live, correctly laid out `CtrlTransfer` (CONTROL).
+        // SAFETY: `request` is a usbfs ioctl whose argument is unused
+        // (RESET), a live `CtrlTransfer` (CONTROL) or a live `c_uint`
+        // interface number (CLAIMINTERFACE), each correctly laid out.
         let r = unsafe { libc::ioctl(file.as_raw_fd(), request as _, arg) };
         if r < 0 {
             Err(io::Error::last_os_error())
@@ -253,10 +273,17 @@ impl UsbBus for UsbFs {
     }
 
     fn reset(&mut self, node: &Path) -> io::Result<()> {
-        Self::ioctl(node, USBDEVFS_RESET, std::ptr::null_mut())
+        let file = Self::open(node)?;
+        Self::ioctl(&file, USBDEVFS_RESET, std::ptr::null_mut())
     }
 
     fn dfu_detach(&mut self, node: &Path, interface: u8) -> io::Result<()> {
+        let file = Self::open(node)?;
+        // Claim the DFU interface for the request (released when the file
+        // closes). No driver binds it, so this normally succeeds; if it
+        // doesn't, send the request anyway, as the kernel still allows it.
+        let mut iface = libc::c_uint::from(interface);
+        let _ = Self::ioctl(&file, USBDEVFS_CLAIMINTERFACE, (&raw mut iface).cast());
         let mut req = CtrlTransfer {
             request_type: REQ_CLASS_INTERFACE_OUT,
             request: DFU_DETACH,
@@ -266,7 +293,7 @@ impl UsbBus for UsbFs {
             timeout: u32::from(DETACH_TIMEOUT_MS),
             data: std::ptr::null_mut(),
         };
-        Self::ioctl(node, USBDEVFS_CONTROL, (&raw mut req).cast())
+        Self::ioctl(&file, USBDEVFS_CONTROL, (&raw mut req).cast())
     }
 
     fn sleep(&mut self, d: Duration) {
@@ -482,6 +509,7 @@ mod tests {
         assert_eq!(USBDEVFS_RESET, 0x5514);
         #[cfg(target_pointer_width = "64")]
         assert_eq!(USBDEVFS_CONTROL, 0xc018_5500);
+        assert_eq!(USBDEVFS_CLAIMINTERFACE, 0x8004_550f);
     }
 
     #[test]
