@@ -18,6 +18,8 @@
 #include <newdev.h>
 #include <devguid.h>
 #include <cfgmgr32.h>
+#include <initguid.h>
+#include <devpkey.h>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -104,6 +106,116 @@ static bool CreateDeviceNode()
     return ok;
 }
 
+// Run one step of a device installation; ERROR_DI_DO_DEFAULT means no
+// installer had anything to do for it.
+static bool CallInstaller(DI_FUNCTION function, HDEVINFO set, SP_DEVINFO_DATA* info,
+                          const wchar_t* what)
+{
+    if (SetupDiCallClassInstaller(function, set, info) || GetLastError() == ERROR_DI_DO_DEFAULT) {
+        return true;
+    }
+    PrintError(what);
+    return false;
+}
+
+// The driver installation a device's endpoints record (see DriverInstall).
+static bool ReadDriverInstall(HDEVINFO set, SP_DEVINFO_DATA* info, DriverInstall* install)
+{
+    // Undocumented, so not in devpkey.h.
+    static const DEVPROPKEY driverKey = {
+        {0x83da6326, 0x97a6, 0x4088, {0x94, 0x53, 0xa1, 0x92, 0x3f, 0x57, 0x3b, 0x29}}, 3};
+    wchar_t driver[512] = {};
+    DEVPROPTYPE type = 0;
+    if (!SetupDiGetDevicePropertyW(set, info, &driverKey, &type, reinterpret_cast<PBYTE>(driver),
+                                   sizeof(driver) - sizeof(wchar_t), nullptr, 0) ||
+        type != DEVPROP_TYPE_STRING ||
+        !SetupDiGetDevicePropertyW(set, info, &DEVPKEY_Device_InstallDate, &type,
+                                   reinterpret_cast<PBYTE>(&install->date),
+                                   sizeof(install->date), nullptr, 0) ||
+        type != DEVPROP_TYPE_FILETIME) {
+        return false;
+    }
+    install->driver = driver;
+    return true;
+}
+
+// Install the driver package `staged` (an INF already in the driver store)
+// on an existing device node, keeping its audio endpoints' IDs.
+//
+// Windows replaces a device's endpoints with new ones (new IDs, old ones
+// deleted) when it finds the device reinstalled, which every driver install
+// does, even of the same package (see DriverInstall). OBS and Discord store
+// endpoint IDs, so they would lose the Crossfade devices on every update.
+// UpdateDriverForPlugAndPlayDevices restarts the device straight away, so
+// install without restarting it (DI_DONOTCALLCONFIGMG), tell the endpoints
+// about the new installation, then restart the device. The restart also
+// makes Windows build endpoints for subdevices the update adds, which it
+// would otherwise leave until the next reboot.
+static bool UpdateDevice(HDEVINFO set, SP_DEVINFO_DATA* info, const wchar_t* staged,
+                         bool* reboot)
+{
+    DriverInstall before;
+    bool haveBefore = ReadDriverInstall(set, info, &before);
+
+    SP_DEVINSTALL_PARAMS_W params = {sizeof(params)};
+    if (!SetupDiGetDeviceInstallParamsW(set, info, &params)) {
+        PrintError(L"SetupDiGetDeviceInstallParams");
+        return false;
+    }
+    wcscpy_s(params.DriverPath, staged);
+    params.Flags |= DI_ENUMSINGLEINF;
+    if (!SetupDiSetDeviceInstallParamsW(set, info, &params)) {
+        PrintError(L"SetupDiSetDeviceInstallParams");
+        return false;
+    }
+    if (!SetupDiBuildDriverInfoList(set, info, SPDIT_COMPATDRIVER)) {
+        PrintError(L"SetupDiBuildDriverInfoList");
+        return false;
+    }
+    if (!CallInstaller(DIF_SELECTBESTCOMPATDRV, set, info, L"DIF_SELECTBESTCOMPATDRV")) {
+        return false;
+    }
+
+    SetupDiGetDeviceInstallParamsW(set, info, &params);
+    params.Flags |= DI_DONOTCALLCONFIGMG;
+    SetupDiSetDeviceInstallParamsW(set, info, &params);
+    // The steps of a device installation, in their documented order.
+    if (!CallInstaller(DIF_ALLOW_INSTALL, set, info, L"DIF_ALLOW_INSTALL") ||
+        !CallInstaller(DIF_INSTALLDEVICEFILES, set, info, L"DIF_INSTALLDEVICEFILES") ||
+        !CallInstaller(DIF_REGISTER_COINSTALLERS, set, info, L"DIF_REGISTER_COINSTALLERS") ||
+        !CallInstaller(DIF_INSTALLINTERFACES, set, info, L"DIF_INSTALLINTERFACES") ||
+        !CallInstaller(DIF_INSTALLDEVICE, set, info, L"DIF_INSTALLDEVICE")) {
+        return false;
+    }
+
+    DriverInstall after;
+    if (!haveBefore || !ReadDriverInstall(set, info, &after) ||
+        CarryEndpointsOver(before, after) == 0) {
+        fwprintf(stderr, L"Could not keep the audio endpoints; apps will have to select the "
+                         L"Crossfade devices again.\n");
+    }
+
+    // Restart the device on its new driver.
+    SetupDiGetDeviceInstallParamsW(set, info, &params);
+    params.Flags &= ~(DI_DONOTCALLCONFIGMG | DI_NEEDRESTART | DI_NEEDREBOOT);
+    SetupDiSetDeviceInstallParamsW(set, info, &params);
+    SP_PROPCHANGE_PARAMS change = {};
+    change.ClassInstallHeader.cbSize = sizeof(change.ClassInstallHeader);
+    change.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE;
+    change.StateChange = DICS_PROPCHANGE;
+    change.Scope = DICS_FLAG_GLOBAL;
+    if (!SetupDiSetClassInstallParamsW(set, info, &change.ClassInstallHeader, sizeof(change)) ||
+        !CallInstaller(DIF_PROPERTYCHANGE, set, info, L"Restarting the device")) {
+        *reboot = true;
+        return true;
+    }
+    SetupDiGetDeviceInstallParamsW(set, info, &params);
+    if (params.Flags & (DI_NEEDRESTART | DI_NEEDREBOOT)) {
+        *reboot = true;
+    }
+    return true;
+}
+
 static int Install(const wchar_t* infArg)
 {
     wchar_t inf[MAX_PATH];
@@ -112,19 +224,48 @@ static int Install(const wchar_t* infArg)
         fwprintf(stderr, L"INF not found: %s\n", infArg);
         return 2;
     }
-    int existing = ForEachDevice([](HDEVINFO, SP_DEVINFO_DATA*) {});
-    if (existing == 0) {
+    // Only devices that are present can take a driver.
+    int present = 0;
+    ForEachDevice([&](HDEVINFO, SP_DEVINFO_DATA* info) {
+        ULONG status = 0, code = 0;
+        if (CM_Get_DevNode_Status(&status, &code, info->DevInst, 0) == CR_SUCCESS) {
+            present++;
+        }
+    });
+    if (present == 0) {
         wprintf(L"Creating the Crossfade Virtual Audio device...\n");
         if (!CreateDeviceNode()) {
             return 1;
         }
     }
     wprintf(L"Installing the driver from %s...\n", inf);
-    BOOL reboot = FALSE;
-    if (!UpdateDriverForPlugAndPlayDevicesW(nullptr, CF_HARDWARE_ID, inf, INSTALLFLAG_FORCE,
-                                            &reboot)) {
-        PrintError(L"UpdateDriverForPlugAndPlayDevices");
-        return 1;
+    bool reboot = false;
+    if (present == 0) {
+        BOOL needReboot = FALSE;
+        if (!UpdateDriverForPlugAndPlayDevicesW(nullptr, CF_HARDWARE_ID, inf, INSTALLFLAG_FORCE,
+                                                &needReboot)) {
+            PrintError(L"UpdateDriverForPlugAndPlayDevices");
+            return 1;
+        }
+        reboot = needReboot != FALSE;
+    } else {
+        // An update: stage the package in the driver store, then install it
+        // on the existing device without losing its endpoints.
+        wchar_t staged[MAX_PATH];
+        if (!SetupCopyOEMInfW(inf, nullptr, SPOST_PATH, 0, staged, MAX_PATH, nullptr, nullptr)) {
+            PrintError(L"SetupCopyOEMInf");
+            return 1;
+        }
+        bool ok = true;
+        ForEachDevice([&](HDEVINFO set, SP_DEVINFO_DATA* info) {
+            ULONG status = 0, code = 0;
+            if (ok && CM_Get_DevNode_Status(&status, &code, info->DevInst, 0) == CR_SUCCESS) {
+                ok = UpdateDevice(set, info, staged, &reboot);
+            }
+        });
+        if (!ok) {
+            return 1;
+        }
     }
     if (reboot) {
         wprintf(L"Installed. Restart Windows to finish.\n");

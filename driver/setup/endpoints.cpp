@@ -232,3 +232,74 @@ int NameEndpoints(const std::wstring (&channelNames)[CF_RENDER_SLOTS],
     enumerator->Release();
     return found;
 }
+
+// The endpoint properties behind DriverInstall (copies of the device node's
+// {83da6326-...},3 and DEVPKEY_Device_InstallDate).
+static const PROPERTYKEY PKEY_CfDriverInstall = {
+    {0x83da6326, 0x97a6, 0x4088, {0x94, 0x53, 0xa1, 0x92, 0x3f, 0x57, 0x3b, 0x29}}, 3};
+static const PROPERTYKEY PKEY_CfInstallDate = {
+    {0x83da6326, 0x97a6, 0x4088, {0x94, 0x53, 0xa1, 0x92, 0x3f, 0x57, 0x3b, 0x29}}, 100};
+
+static bool Recorded(IPropertyStore* store, const DriverInstall& install)
+{
+    PROPVARIANT driver, date;
+    PropVariantInit(&driver);
+    PropVariantInit(&date);
+    bool same = SUCCEEDED(store->GetValue(PKEY_CfDriverInstall, &driver)) &&
+                driver.vt == VT_LPWSTR && install.driver == driver.pwszVal &&
+                SUCCEEDED(store->GetValue(PKEY_CfInstallDate, &date)) && date.vt == VT_FILETIME &&
+                CompareFileTime(&date.filetime, &install.date) == 0;
+    PropVariantClear(&driver);
+    PropVariantClear(&date);
+    return same;
+}
+
+int CarryEndpointsOver(const DriverInstall& from, const DriverInstall& to)
+{
+    IMMDeviceEnumerator* enumerator = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                IID_PPV_ARGS(&enumerator)))) {
+        fwprintf(stderr, L"Could not open the audio device list.\n");
+        return 0;
+    }
+    int carried = 0;
+    IMMDeviceCollection* devices = nullptr;
+    UINT count = 0;
+    // Disabled or unplugged endpoints too: they come back with their IDs.
+    if (SUCCEEDED(enumerator->EnumAudioEndpoints(eAll, DEVICE_STATEMASK_ALL, &devices))) {
+        devices->GetCount(&count);
+    }
+    for (UINT i = 0; i < count; i++) {
+        IMMDevice* device = nullptr;
+        IPropertyStore* store = nullptr;
+        if (FAILED(devices->Item(i, &device))) {
+            continue;
+        }
+        // The installation string names this device's driver package, so
+        // only our own endpoints match.
+        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &store)) && Recorded(store, from)) {
+            store->Release();
+            store = nullptr;
+            PROPVARIANT driver, date;
+            PropVariantInit(&date);
+            date.vt = VT_FILETIME;
+            date.filetime = to.date;
+            if (SUCCEEDED(InitPropVariantFromString(to.driver.c_str(), &driver))) {
+                if (SUCCEEDED(device->OpenPropertyStore(STGM_READWRITE, &store)) &&
+                    SUCCEEDED(store->SetValue(PKEY_CfDriverInstall, driver)) &&
+                    SUCCEEDED(store->SetValue(PKEY_CfInstallDate, date)) &&
+                    SUCCEEDED(store->Commit())) {
+                    carried++;
+                } else {
+                    fwprintf(stderr, L"Could not update an endpoint; it will get a new ID.\n");
+                }
+                PropVariantClear(&driver);
+            }
+        }
+        if (store) store->Release();
+        device->Release();
+    }
+    if (devices) devices->Release();
+    enumerator->Release();
+    return carried;
+}
