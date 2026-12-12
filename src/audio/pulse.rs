@@ -604,7 +604,7 @@ impl PulseManager {
     }
 
     /// Runtime state (load status + parameters) of a channel's VST rack.
-    pub fn vst_runtime(&self, id: u64) -> Vec<fx::VstRuntime> {
+    pub fn vst_runtime(&self, id: u64) -> Vec<crate::rack::VstRuntime> {
         self.inner.borrow().fx.vst_runtime(id)
     }
 

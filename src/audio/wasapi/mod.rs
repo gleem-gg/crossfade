@@ -25,6 +25,7 @@
 mod devices;
 mod driver;
 mod engine;
+mod fxhost;
 mod namer;
 mod policy;
 mod sessions;
@@ -40,6 +41,8 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use self::devices::{Devices, Endpoint};
 use self::driver::{DriverRole, MAX_MICS, MAX_SLOTS};
 use self::engine::{Command, Engine, EngineEvent, InputSpec, MixOut, Processing};
+use self::fxhost::{Ensure, FxHosts, HostEvent};
+pub use self::fxhost::probe as probe_vst;
 use self::policy::AppRouting;
 use self::sessions::Sessions;
 use super::{AudioEvent, MixId, SinkEntry, SourceEntry, is_elgato_wave, is_wave_xlr};
@@ -75,6 +78,8 @@ struct Inner {
     sessions: Option<Sessions>,
     routing: Option<AppRouting>,
     engine: Option<Engine>,
+    /// Per-channel VST3 hosts.
+    fx: FxHosts,
     endpoints: Vec<Endpoint>,
     default_render: Option<String>,
     default_capture: Option<String>,
@@ -104,6 +109,7 @@ impl WasapiManager {
                 sessions: None,
                 routing: None,
                 engine: None,
+                fx: FxHosts::new(),
                 endpoints: Vec::new(),
                 default_render: None,
                 default_capture: None,
@@ -204,6 +210,9 @@ impl WasapiManager {
         if let Some(mut engine) = inner.engine.take() {
             engine.stop();
         }
+        // Their audio paths went with the engine; channels start new hosts
+        // when they are wired again.
+        inner.fx.shutdown_all();
     }
 
     fn send(&self, cmd: Command) {
@@ -245,8 +254,15 @@ impl WasapiManager {
                     }
                 }
                 EngineEvent::Warning(msg) => eprintln!("gleem-crossfade: {msg}"),
+                EngineEvent::FxStalled(id) => {
+                    eprintln!("gleem-crossfade: the plugin host of channel {id} stopped responding");
+                    self.inner.borrow_mut().fx.kill(id);
+                    self.sync_fx(id);
+                    self.emit(AudioEvent::VstChanged(id));
+                }
             }
         }
+        self.poll_fx();
 
         let now = Instant::now();
         let devices_dirty = {
@@ -472,6 +488,7 @@ impl WasapiManager {
         let exists = self.inner.borrow().config.borrow().channel(id).is_some();
         if !exists {
             self.send(Command::Remove(id));
+            self.inner.borrow_mut().fx.forget_channel(id);
             self.reconcile_apps();
             self.sync_endpoint_names();
             return;
@@ -489,6 +506,7 @@ impl WasapiManager {
         self.send_input(id);
         self.send_gains(id);
         self.send_processing(id);
+        self.sync_fx(id);
         self.reconcile_apps();
         self.sync_endpoint_names();
     }
@@ -534,6 +552,80 @@ impl WasapiManager {
     /// Point a channel's meter at its configured tap.
     pub fn apply_meter_tap(&self, id: u64) {
         self.send_processing(id);
+    }
+
+    // ---- VST effects ----------------------------------------------------------------
+
+    /// Start, restart or stop the channel's plugin host to match its
+    /// config. Until a new host is ready the channel plays dry.
+    fn sync_fx(&self, id: u64) {
+        let cfg = self.inner.borrow().config.borrow().channel(id).cloned();
+        let Some(cfg) = cfg else {
+            return;
+        };
+        let result = self.inner.borrow_mut().fx.ensure(id, &cfg);
+        if result == Ensure::Restarted {
+            self.send(Command::SetFx { id, fx: None });
+            self.emit(AudioEvent::VstChanged(id));
+        }
+    }
+
+    fn poll_fx(&self) {
+        let events = self.inner.borrow_mut().fx.poll();
+        for ev in events {
+            match ev {
+                HostEvent::Ready(id, link) => self.send(Command::SetFx { id, fx: Some(link) }),
+                HostEvent::Reply(id, outcome) => {
+                    if !outcome.params.is_empty() {
+                        // Edits made in a plugin's own window: persist them
+                        // like slider changes.
+                        {
+                            let inner = self.inner.borrow();
+                            let mut cfg = inner.config.borrow_mut();
+                            if let Some(ch) = cfg.channel_mut(id) {
+                                for (cfg_id, index, value) in &outcome.params {
+                                    if let Some(p) = ch.vst_mut(*cfg_id) {
+                                        p.params.insert(index.to_string(), *value);
+                                    }
+                                }
+                            }
+                        }
+                        self.emit(AudioEvent::VstParams(id, outcome.params));
+                    }
+                    if outcome.structure_changed {
+                        self.emit(AudioEvent::VstChanged(id));
+                    }
+                }
+                HostEvent::Died(id) => {
+                    eprintln!("gleem-crossfade: the plugin host of channel {id} exited");
+                    self.send(Command::SetFx { id, fx: None });
+                    self.sync_fx(id);
+                    self.emit(AudioEvent::VstChanged(id));
+                }
+            }
+        }
+    }
+
+    /// Apply a change to a channel's effects (plugins added, removed,
+    /// reordered, switched or bypassed). Only the plugin host depends on
+    /// them here; it is replaced, as the Windows host takes no live edits.
+    pub fn apply_channel_effects(&self, id: u64) {
+        self.sync_fx(id);
+    }
+
+    /// Runtime state (load status + parameters) of a channel's plugins.
+    pub fn vst_runtime(&self, id: u64) -> Vec<crate::rack::VstRuntime> {
+        self.inner.borrow().fx.runtime(id)
+    }
+
+    /// Push a parameter value into a channel's running host.
+    pub fn set_vst_param(&self, channel: u64, cfg_id: u64, index: u32, value: f64) {
+        self.inner.borrow_mut().fx.set_param(channel, cfg_id, index, value);
+    }
+
+    /// Open a plugin's own editor window (shown by its host).
+    pub fn show_vst_ui(&self, channel: u64, cfg_id: u64) {
+        self.inner.borrow_mut().fx.show_ui(channel, cfg_id);
     }
 
     pub fn apply_channel_mix(&self, id: u64, _mix: MixId) {

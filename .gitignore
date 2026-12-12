@@ -1,5 +1,7 @@
 /target
 /.idea
 /driver/build
+/vsthost/build
+/vsthost/vst3sdk
 /packaging/windows/build
 /flatpak-cargo-generator.py

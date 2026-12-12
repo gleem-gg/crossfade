@@ -185,7 +185,6 @@ impl ChannelStrip {
         fx.add_css_class("flat");
         fx.add_css_class("circular");
         // Effect chains (LV2 via PipeWire, VST via Carla) are Linux-only.
-        fx.set_visible(cfg!(target_os = "linux"));
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         header.append(&name);
@@ -623,7 +622,11 @@ impl ChannelStrip {
     /// Tint the FX button while the channel processes through effects;
     /// bypassed effects leave it untinted and say so in the tooltip.
     pub fn update_fx_indicator(&self, c: &ChannelConfig) {
-        let lv2 = c.effects.iter().filter(|e| e.enabled).count();
+        let lv2 = if cfg!(target_os = "linux") {
+            c.effects.iter().filter(|e| e.enabled).count()
+        } else {
+            0
+        };
         let vst = c.vst_plugins.iter().filter(|p| p.enabled).count();
         if c.fx_active() {
             self.fx.add_css_class("accent");

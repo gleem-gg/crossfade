@@ -2,10 +2,11 @@
 #
 #   .\packaging\windows\build-installer.ps1
 #
-# Builds the app (release) and the driver package, stages everything the
-# app needs at runtime, and compiles crossfade.iss with Inno Setup 6.
+# Builds the app (release), the VST plugin host and the driver package,
+# stages everything the app needs at runtime, and compiles crossfade.iss
+# with Inno Setup 6.
 #
-# Requirements: Rust, the gvsbuild GTK4 bundle in C:\gtk (or -GtkRoot),
+# Requirements: Rust, git, the gvsbuild GTK4 bundle in C:\gtk (or -GtkRoot),
 # Visual Studio 2022 Build Tools with the C++ workload and the WDK (for the
 # driver and dumpbin), and Inno Setup 6.
 param(
@@ -44,6 +45,7 @@ if (-not $SkipBuild) {
     } finally {
         Pop-Location
     }
+    & (Join-Path $root 'vsthost\build.ps1')
     & (Join-Path $root 'driver\build.ps1')
 }
 $exe = Join-Path $root 'target\release\gleem-crossfade.exe'
@@ -70,6 +72,8 @@ function Add-WithDependencies([string] $path, [string] $dest) {
 }
 
 Add-WithDependencies $exe $bin
+# The VST3 plugin host, found next to the app.
+Add-WithDependencies (Join-Path $root 'vsthost\build\x64\Release\crossfade-vsthost.exe') $bin
 # GLib starts gdbus.exe as the session bus (single instance, --quit, D-Bus API).
 Add-WithDependencies "$GtkRoot\bin\gdbus.exe" $bin
 # The SVG image loader (symbolic icons, tray icon); its own dependencies go
@@ -98,6 +102,16 @@ foreach ($file in 'CrossfadeAudio.sys', 'CrossfadeAudio.inf', 'crossfadeaudio.ca
 }
 
 Copy-Item (Join-Path $root 'LICENSE') (Join-Path $stage 'LICENSE.txt')
+# The VST3 SDK (MIT) is compiled into the plugin host.
+$notices = @(
+    'Gleem Crossfade includes the following third-party software.',
+    '',
+    '== VST 3 SDK (crossfade-vsthost.exe) ==',
+    'VST is a registered trademark of Steinberg Media Technologies GmbH.',
+    '',
+    (Get-Content -Raw -Encoding utf8 (Join-Path $root 'vsthost\vst3sdk\pluginterfaces\LICENSE.txt'))
+)
+Set-Content -Path (Join-Path $stage 'THIRD-PARTY-NOTICES.txt') -Value $notices -Encoding utf8
 
 $size = (Get-ChildItem $stage -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
 Write-Host ("Staged {0} files, {1:N1} MB" -f (Get-ChildItem $stage -Recurse -File).Count, $size)

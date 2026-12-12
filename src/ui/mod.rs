@@ -1,7 +1,6 @@
 pub mod channel_settings;
 pub mod channel_strip;
 pub mod dbus;
-#[cfg(target_os = "linux")]
 pub mod effects;
 pub mod input_picker;
 pub mod matrix;

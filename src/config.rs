@@ -405,7 +405,6 @@ impl ChannelConfig {
 
     /// VST plugins that should actually be loaded into the rack (none while
     /// the channel's effects are bypassed).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn enabled_vsts(&self) -> Vec<&VstPluginConfig> {
         self.vst_plugins
             .iter()
@@ -413,9 +412,11 @@ impl ChannelConfig {
             .collect()
     }
 
-    /// Whether any effect is switched on, bypassed or not.
+    /// Whether any effect is switched on, bypassed or not (LV2 chains only
+    /// exist on Linux).
     pub fn has_enabled_fx(&self) -> bool {
-        self.effects.iter().any(|e| e.enabled) || self.vst_plugins.iter().any(|p| p.enabled)
+        (cfg!(target_os = "linux") && self.effects.iter().any(|e| e.enabled))
+            || self.vst_plugins.iter().any(|p| p.enabled)
     }
 
     /// Whether this channel's audio runs through effects right now.
@@ -463,7 +464,6 @@ impl ChannelConfig {
     }
 
     /// Append a VST plugin from a discovery entry.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn add_vst(&mut self, entry: &crate::vst::VstEntry) -> u64 {
         let id = self.next_effect_id;
         self.next_effect_id += 1;
@@ -479,7 +479,6 @@ impl ChannelConfig {
         id
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn vst_mut(&mut self, vst_id: u64) -> Option<&mut VstPluginConfig> {
         self.vst_plugins.iter_mut().find(|p| p.id == vst_id)
     }
@@ -1858,7 +1857,8 @@ mod tests {
         assert_eq!(mic.gain_db, 0.0);
         assert_eq!(mic.meter_tap, MeterTap::PostEffects);
         assert!(!mic.effects_bypassed && !mic.invert_phase && !mic.conditioning_active());
-        assert!(mic.fx_active());
+        // Its LV2 effect only runs where LV2 chains exist.
+        assert_eq!(mic.fx_active(), cfg!(target_os = "linux"));
         // Every loopback keeps the latency it always had.
         assert_eq!(cfg.send_latency_ms(1, MixId::MONITOR), 30);
         assert_eq!(cfg.send_latency_ms(1, MixId::STREAM), 30);

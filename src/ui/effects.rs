@@ -1,5 +1,6 @@
-//! Per-channel effects dialog: an ordered LV2 plugin chain with inline
-//! parameter editing, plus the optional Carla VST rack.
+//! Per-channel effects dialog: the VST rack (hosted by Carla on Linux, by
+//! crossfade-vsthost.exe on Windows) and, on Linux, an ordered LV2 plugin
+//! chain, both with inline parameter editing.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -11,8 +12,9 @@ use gtk::{gio, glib};
 
 use crate::audio::AudioManager;
 use crate::config::Config;
-use crate::fx::{Latency, VstParamInfo, VstState};
+#[cfg(target_os = "linux")]
 use crate::lv2;
+use crate::rack::{Latency, VstParamInfo, VstState};
 use crate::vst;
 
 /// Everything the dialog needs from the main window.
@@ -141,11 +143,13 @@ fn rebuild_groups(state: &Rc<DialogState>) {
         state.effects_box.remove(&child);
     }
     state.effects_box.append(&build_vst_group(state));
+    #[cfg(target_os = "linux")]
     state.effects_box.append(&build_lv2_group(state));
 }
 
 // ---- LV2 chain -------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 fn build_lv2_group(state: &Rc<DialogState>) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder()
         .title("Effect Chain (LV2)")
@@ -284,6 +288,7 @@ fn build_lv2_group(state: &Rc<DialogState>) -> adw::PreferencesGroup {
     group
 }
 
+#[cfg(target_os = "linux")]
 /// One parameter row: a switch for toggle ports, otherwise a slider.
 fn control_row(
     state: &Rc<DialogState>,
@@ -332,6 +337,7 @@ fn control_row(
     row
 }
 
+#[cfg(target_os = "linux")]
 /// Persist a control value and (debounced) push it into the running chain.
 fn control_change(
     state: &Rc<DialogState>,
@@ -387,6 +393,7 @@ fn structural_change(
 
 // ---- Plugin picker -----------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 fn open_plugin_picker(state: &Rc<DialogState>) {
     let Some(catalog) = lv2::catalog() else {
         return;
@@ -470,12 +477,13 @@ fn open_plugin_picker(state: &Rc<DialogState>) {
 // ---- VST rack ----------------------------------------------------------------
 
 fn build_vst_group(state: &Rc<DialogState>) -> adw::PreferencesGroup {
+    #[cfg(target_os = "linux")]
+    let description = "VST2/VST3 plugins from your plugin folders, processed before the LV2 chain.";
+    #[cfg(windows)]
+    let description = "VST3 plugins from your plugin folders, processed in this order.";
     let group = adw::PreferencesGroup::builder()
         .title("VST Rack")
-        .description(
-            "VST2/VST3 plugins from your plugin folders, processed before \
-             the LV2 chain.",
-        )
+        .description(description)
         .build();
     let available = vst::available();
 
@@ -636,8 +644,7 @@ fn build_vst_group(state: &Rc<DialogState>) -> adw::PreferencesGroup {
         });
     if let Some(total) = total.filter(|t| t.frames > 0) {
         group.set_description(Some(&format!(
-            "VST2/VST3 plugins from your plugin folders, processed before \
-             the LV2 chain. Total latency: {}.",
+            "{description} Total latency: {}.",
             latency_text(total)
         )));
     }
@@ -651,10 +658,13 @@ fn build_vst_group(state: &Rc<DialogState>) -> adw::PreferencesGroup {
         add_row.connect_activated(move |_| open_vst_picker(&state_c));
         group.add(&add_row);
     } else {
-        group.set_description(Some(
-            "VST hosting requires Carla's engine and Python. Install the \
-             “Carla” package to add VST plugins here.",
-        ));
+        #[cfg(target_os = "linux")]
+        let missing = "VST hosting requires Carla's engine and Python. Install the \
+                       “Carla” package to add VST plugins here.";
+        #[cfg(windows)]
+        let missing = "The plugin host (crossfade-vsthost.exe) is missing from this \
+                       installation. Reinstall Crossfade to add VST plugins here.";
+        group.set_description(Some(missing));
     }
 
     group
@@ -801,10 +811,7 @@ fn open_vst_picker(state: &Rc<DialogState>) {
             if entries.is_empty() && hidden.is_empty() {
                 let row = adw::ActionRow::builder()
                     .title("No VST Plugins Found")
-                    .subtitle(
-                        "Searched ~/vst, ~/.vst, ~/.vst3, the system vst/vst3 \
-                         folders, and $VST_PATH/$VST3_PATH.",
-                    )
+                    .subtitle(vst::SEARCHED)
                     .build();
                 list.append(&row);
             }

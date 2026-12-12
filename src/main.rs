@@ -9,6 +9,7 @@ mod fx;
 mod lv2;
 mod midi;
 mod platform;
+mod rack;
 mod ui;
 mod vst;
 #[cfg(target_os = "linux")]
@@ -55,13 +56,11 @@ fn main() -> glib::ExitCode {
         "Quit the running instance, as its Quit menu item does (used by the installer)",
         None,
     );
-    #[cfg(target_os = "linux")]
     add_effect_options(&app);
     let start_hidden = Rc::new(Cell::new(false));
     {
         let start_hidden = start_hidden.clone();
         app.connect_handle_local_options(move |app, options| {
-            #[cfg(target_os = "linux")]
             if let Some(code) = handle_effect_options(options) {
                 return std::ops::ControlFlow::Break(code);
             }
@@ -81,7 +80,6 @@ fn main() -> glib::ExitCode {
         #[cfg(target_os = "linux")]
         lv2::warm();
         // Warm the VST discovery cache so the plugin picker opens fast.
-        #[cfg(target_os = "linux")]
         if vst::available() {
             std::thread::spawn(|| {
                 let _ = vst::scan();
@@ -134,8 +132,8 @@ fn quit_running_instance(app: &adw::Application) -> glib::ExitCode {
     glib::ExitCode::SUCCESS
 }
 
-#[cfg(target_os = "linux")]
 fn add_effect_options(app: &adw::Application) {
+    #[cfg(target_os = "linux")]
     app.add_main_option(
         "list-lv2",
         glib::Char::from(0u8),
@@ -154,9 +152,9 @@ fn add_effect_options(app: &adw::Application) {
     );
 }
 
-/// `--list-lv2` / `--list-vst`: print the plugin catalog and exit.
-#[cfg(target_os = "linux")]
+/// `--list-lv2` (Linux) / `--list-vst`: print the plugin catalog and exit.
 fn handle_effect_options(options: &glib::VariantDict) -> Option<glib::ExitCode> {
+    #[cfg(target_os = "linux")]
     if options.contains("list-lv2") {
         match lv2::catalog() {
             Some(cat) => {
@@ -175,7 +173,10 @@ fn handle_effect_options(options: &glib::VariantDict) -> Option<glib::ExitCode> 
     }
     if options.contains("list-vst") {
         if !vst::available() {
+            #[cfg(target_os = "linux")]
             eprintln!("VST hosting unavailable (Carla and/or python3 missing)");
+            #[cfg(windows)]
+            eprintln!("VST hosting unavailable (crossfade-vsthost.exe missing)");
             return Some(glib::ExitCode::FAILURE);
         }
         let entries = vst::scan();

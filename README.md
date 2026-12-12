@@ -171,9 +171,10 @@ the same way Windows' *App volume and device preferences* does.
 
 The driver is not Microsoft-signed yet. Until it is, it only installs on
 machines in test-signing mode; see [driver/README.md](driver/README.md) for
-build and install steps. Effects (VST/LV2) are not available on Windows
-yet. The D-Bus API works on GLib's own session bus, which it starts
-automatically.
+build and install steps. Effects on Windows are VST3 plugins, found in
+`Common Files\VST3`, your own `AppData\Local\Programs\Common\VST3` and
+`%VST3_PATH%`; LV2 and VST2 plugins are Linux-only. The D-Bus API works on
+GLib's own session bus, which it starts automatically.
 
 Building the app needs Rust and the [gvsbuild](https://github.com/wingtk/gvsbuild)
 GTK4 bundle unpacked to `C:\gtk`:
@@ -312,6 +313,14 @@ over a JSON pipe) that appears as a JACK client and is wired in with
 `pw-link`; plugins are probed once with `carla-discovery-native` and cached
 in `~/.cache/gleem-crossfade/vst-scan-v2.json`. A crashing plugin can't take
 Crossfade down — the channel falls back to its direct wiring.
+
+On Windows, Crossfade mixes in-process (a WASAPI engine on a real-time
+thread) and hosts each channel's VST3 plugins in a `crossfade-vsthost.exe`
+of its own ([vsthost/](vsthost/README.md)). Every 5 ms tick, the engine
+hands each channel's audio to its host through shared memory and collects
+the result before mixing; the hosts of all channels work in parallel. A
+crashing or hanging plugin only costs its channel's effects: the channel
+plays dry and the host is restarted.
 
 ## License
 
