@@ -11,6 +11,8 @@ mod midi;
 mod platform;
 mod ui;
 mod vst;
+#[cfg(target_os = "linux")]
+mod wave;
 
 use std::cell::Cell;
 use std::rc::Rc;

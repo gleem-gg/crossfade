@@ -18,6 +18,8 @@ pub mod tray;
 #[cfg(windows)]
 #[path = "tray_win.rs"]
 pub mod tray;
+#[cfg(target_os = "linux")]
+pub mod wave_watchdog;
 pub mod wave_xlr;
 pub mod window;
 

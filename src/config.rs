@@ -931,6 +931,11 @@ pub struct Config {
     /// produce a notice instead of the full dialog.
     pub setup_done: bool,
     pub wave_xlr: WaveXlrConfig,
+    /// Restart the firmware of an Elgato Wave that stopped passing audio
+    /// without asking first (Linux; see `wave`). On by default: the
+    /// alternative is unplugging the device.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub wave_auto_restart: bool,
     pub midi: MidiConfig,
     pub linux_audio: LinuxAudioConfig,
 }
@@ -969,6 +974,7 @@ impl Config {
             legacy_vod_mix_enabled: false,
             setup_done: false,
             wave_xlr: WaveXlrConfig::default(),
+            wave_auto_restart: true,
             midi: MidiConfig::default(),
             linux_audio: LinuxAudioConfig::default(),
         }

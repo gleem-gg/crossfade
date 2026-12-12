@@ -32,7 +32,7 @@ use pulse::context::{Context, FlagSet as CtxFlagSet, State as CtxState};
 use pulse::def::BufferAttr;
 use pulse::proplist::{properties, Proplist};
 use pulse::sample::{Format, Spec};
-use pulse::stream::{FlagSet as StreamFlagSet, PeekResult, Stream};
+use pulse::stream::{FlagSet as StreamFlagSet, PeekResult, State as StreamState, Stream};
 use pulse::volume::{ChannelVolumes, Volume};
 
 use super::{is_elgato_wave, is_wave_xlr, AudioEvent, LevelTarget, MixId, SinkEntry, SourceEntry};
@@ -114,13 +114,23 @@ fn sanitize_desc(s: &str) -> String {
 /// sink/source a same-named stream used in an earlier session.
 /// `latency_ms` is the loopback's fixed end-to-end latency (PipeWire
 /// buffers up to it), which also carries a channel's lip-sync delay.
+///
+/// The capture side also carries `CAPTURE_STAY_PUT`: when its device
+/// disconnects it stays unlinked instead of falling back to the default
+/// source, which would put another microphone on the mixes (#37).
 fn loopback_args(source: &str, sink: &str, tag: &str, latency_ms: u32) -> String {
     format!(
         "source=\"{source}\" sink=\"{sink}\" latency_msec={latency_ms} \
          sink_input_properties='media.name=\"{tag} out\" state.restore-props=false state.restore-target=false' \
-         source_output_properties='media.name=\"{tag} in\" state.restore-props=false state.restore-target=false'"
+         source_output_properties='media.name=\"{tag} in\" state.restore-props=false state.restore-target=false {CAPTURE_STAY_PUT}'"
     )
 }
+
+/// Keeps a capture stream on its own device: `node.dont-fallback` stops
+/// WirePlumber from re-linking it to another source when the device goes
+/// away, and `node.linger` keeps the unlinked stream alive so it re-links
+/// to the same device when that returns.
+const CAPTURE_STAY_PUT: &str = "node.dont-fallback=true node.linger=true";
 
 /// The listed device a configured name refers to: the exact name, else the
 /// name with the ".N" suffix WirePlumber appends when a device re-appears
@@ -315,6 +325,16 @@ struct Inner {
     refresh_queued: bool,
     /// Last loopback load-request token handed out (see `Loopback::request`).
     last_request: u64,
+    /// ALSA card of each hardware capture device, by source index (for
+    /// the Elgato Wave watchdog, which reads the card's status files).
+    source_alsa_cards: HashMap<u32, u32>,
+    /// Last liveness probe sent (see `ping`), and since when probes have
+    /// gone unanswered.
+    ping_sent: Option<Instant>,
+    unanswered_since: Option<Instant>,
+    /// Connecting to the server, since; cleared once the context is ready
+    /// or fails for any reason but a timeout.
+    connecting_since: Option<Instant>,
 }
 
 impl Inner {
@@ -418,6 +438,10 @@ impl PulseManager {
             inner.sink_inputs.clear();
             inner.source_outputs.clear();
             inner.refresh_queued = false;
+            inner.source_alsa_cards.clear();
+            inner.ping_sent = None;
+            inner.unanswered_since = None;
+            inner.connecting_since = Some(Instant::now());
             inner.context = None;
             inner.mainloop = None;
         }
@@ -785,6 +809,66 @@ impl PulseManager {
             .cloned()
     }
 
+    // ---- Liveness and capture state for the Elgato Wave watchdog -------------
+
+    /// Send a cheap request to the server (unless one is in flight) so
+    /// `server_unresponsive_for` can tell a hung server from a quiet one.
+    /// libpulse gives up on a request after 30 s without calling back, so
+    /// an old unanswered probe is followed by a new one.
+    pub fn ping(&self) {
+        const RESEND: Duration = Duration::from_secs(20);
+        let Some(intro) = Self::introspect(&self.inner) else {
+            return;
+        };
+        {
+            let mut inner = self.inner.borrow_mut();
+            let now = Instant::now();
+            if inner.ping_sent.is_some_and(|t| now - t < RESEND) {
+                return;
+            }
+            inner.ping_sent = Some(now);
+            inner.unanswered_since.get_or_insert(now);
+        }
+        let weak = Rc::downgrade(&self.inner);
+        let _ = intro.get_server_info(move |_| {
+            if let Some(rc) = weak.upgrade() {
+                let mut inner = rc.borrow_mut();
+                inner.ping_sent = None;
+                inner.unanswered_since = None;
+            }
+        });
+    }
+
+    /// How long the server has left a request unanswered, or how long a
+    /// connection attempt has been hanging (or timed out). Zero while it
+    /// answers, and while there is no connection for any other reason.
+    pub fn server_unresponsive_for(&self) -> Duration {
+        let inner = self.inner.borrow();
+        [inner.unanswered_since, inner.connecting_since]
+            .into_iter()
+            .flatten()
+            .map(|t| t.elapsed())
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// ALSA cards of the hardware capture devices Crossfade's loopbacks are
+    /// currently recording from (their capture PCM must be running).
+    pub fn capturing_alsa_cards(&self) -> Vec<u32> {
+        let inner = self.inner.borrow();
+        let mut cards: Vec<u32> = inner
+            .channels
+            .values()
+            .flat_map(|rt| rt.sends.values().chain([&rt.input_loop]))
+            .filter(|l| l.sink_input.is_some())
+            .filter_map(|l| inner.source_outputs.get(&l.source_output?))
+            .filter_map(|so| inner.source_alsa_cards.get(&so.source).copied())
+            .collect();
+        cards.sort_unstable();
+        cards.dedup();
+        cards
+    }
+
     // ---- Internals -----------------------------------------------------------
 
     fn emit(rc: &Rc<RefCell<Inner>>, ev: AudioEvent) {
@@ -804,10 +888,44 @@ impl PulseManager {
     /// stream, and dispatching one into the freed closure after the Rust
     /// wrapper is gone crashes with a wild jump (observed as SIGSEGV in
     /// do_read/request_cb_proxy when a metered source vanishes mid-rebuild).
+    ///
+    /// A stream the server has not confirmed yet can't be disconnected
+    /// (libpulse refuses with BADSTATE), and simply dropping it would leave
+    /// an orphaned record stream on the server for the rest of the session
+    /// (lingering unlinked, see CAPTURE_STAY_PUT, or re-linking to its
+    /// device when that returns). Such a stream is disconnected as soon as
+    /// it is up; its state callback keeps it alive until then.
     fn drop_peak(stream: &Rc<RefCell<Stream>>) {
         let mut s = stream.borrow_mut();
         s.set_read_callback(None);
-        let _ = s.disconnect();
+        if s.get_state() != StreamState::Creating {
+            let _ = s.disconnect();
+            return;
+        }
+        let slot = Rc::new(RefCell::new(Some(stream.clone())));
+        s.set_state_callback(Some(Box::new(move || {
+            let Some(st) = slot.borrow().clone() else {
+                return;
+            };
+            let Ok(mut s) = st.try_borrow_mut() else {
+                return;
+            };
+            match s.get_state() {
+                StreamState::Unconnected | StreamState::Creating => return,
+                StreamState::Ready => {
+                    let _ = s.disconnect();
+                }
+                StreamState::Failed | StreamState::Terminated => {}
+            }
+            drop(s);
+            // Clearing the callback from inside itself would free the
+            // running closure; release the stream from an idle instead.
+            if let Some(st) = slot.borrow_mut().take() {
+                glib::idle_add_local_once(move || {
+                    st.borrow_mut().set_state_callback(None);
+                });
+            }
+        })));
     }
 
     fn introspect(
@@ -823,6 +941,20 @@ impl PulseManager {
 
     fn on_state_change(rc: &Rc<RefCell<Inner>>) {
         let state = rc.borrow().context.as_ref().map(|c| c.get_state());
+        if matches!(state, Some(CtxState::Ready | CtxState::Failed | CtxState::Terminated)) {
+            let mut inner = rc.borrow_mut();
+            // A connection attempt that timed out keeps counting as an
+            // unresponsive server (see server_unresponsive_for).
+            let timed_out = inner.context.as_ref().is_some_and(|c| {
+                matches!(
+                    pulse::error::Code::try_from(c.errno()),
+                    Ok(pulse::error::Code::Timeout)
+                )
+            });
+            if !timed_out {
+                inner.connecting_since = None;
+            }
+        }
         match state {
             Some(CtxState::Ready) => Self::on_ready(rc),
             Some(CtxState::Failed) => {
@@ -1542,8 +1674,16 @@ impl PulseManager {
         };
         let weak = Rc::downgrade(rc);
         let acc: Rc<RefCell<Vec<SourceEntry>>> = Rc::default();
+        let alsa: Rc<RefCell<HashMap<u32, u32>>> = Rc::default();
         let _ = intro.get_source_info_list(move |res| match res {
             ListResult::Item(s) => {
+                if let Some(card) = s
+                    .proplist
+                    .get_str("alsa.card")
+                    .and_then(|c| c.parse().ok())
+                {
+                    alsa.borrow_mut().insert(s.index, card);
+                }
                 if let Some(name) = s.name.as_ref() {
                     let name = name.to_string();
                     acc.borrow_mut().push(SourceEntry {
@@ -1566,7 +1706,11 @@ impl PulseManager {
                 let Some(rc) = weak.upgrade() else {
                     return;
                 };
-                rc.borrow_mut().sources = acc.take();
+                {
+                    let mut inner = rc.borrow_mut();
+                    inner.sources = acc.take();
+                    inner.source_alsa_cards = alsa.take();
+                }
                 Self::refresh_sink_inputs(&rc);
             }
         });
@@ -2244,13 +2388,16 @@ impl PulseManager {
         source_names: &HashMap<u32, &str>,
         moves: &mut DriftMoves,
     ) -> bool {
+        // The device may have come back under a ".N" dedup name, which a
+        // capture stream left unlinked by its disconnect (CAPTURE_STAY_PUT)
+        // would never find by itself.
         if !l.source_target.is_empty()
             && let Some(so) = l.source_output
             && let Some(entry) = inner.source_outputs.get(&so)
-            && source_names.get(&entry.source).copied() != Some(l.source_target.as_str())
-            && inner.sources.iter().any(|s| s.name == l.source_target)
+            && let Some(target) = inner.source_named(&l.source_target)
+            && source_names.get(&entry.source).copied() != Some(target.name.as_str())
         {
-            moves.sources.push((so, l.source_target.clone()));
+            moves.sources.push((so, target.name.clone()));
         }
         let Some(si) = l.sink_input else {
             return false;
@@ -3075,6 +3222,10 @@ impl PulseManager {
             let _ = props.set_str("media.name", &name);
             let _ = props.set_str("state.restore-props", "false");
             let _ = props.set_str("state.restore-target", "false");
+            // Like the loopbacks' capture side (CAPTURE_STAY_PUT): a meter
+            // whose device vanished must read silence, not another mic.
+            let _ = props.set_str("node.dont-fallback", "true");
+            let _ = props.set_str("node.linger", "true");
             match Stream::new_with_proplist(ctx, &name, &spec, None, &mut props) {
                 Some(s) => s,
                 None => return,
