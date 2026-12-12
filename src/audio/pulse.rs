@@ -282,6 +282,10 @@ impl PulseManager {
                     // (chain gone → direct, VST host gone → chain only).
                     Self::rebuild_channel_inner(&rc, id);
                     Self::emit(&rc, AudioEvent::DevicesChanged);
+                    // The rack rows changed too (restarting, or given up
+                    // after repeated crashes): refresh an open effects
+                    // dialog.
+                    Self::emit(&rc, AudioEvent::VstChanged(id));
                 }
                 FxEvent::VstHostExited(id) => {
                     // A replaced host is gone (its plugin state saved):

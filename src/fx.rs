@@ -122,6 +122,11 @@ pub struct VstParamInfo {
     pub integer: bool,
 }
 
+/// Shown on every row of a rack whose host crashed twice in a row with the
+/// same plugins; any change to the set of enabled plugins starts a new host.
+const RACK_CRASHING: &str =
+    "The plugin host keeps crashing, so the rack is off. Turn a plugin off to find the one that crashes.";
+
 #[derive(Clone, Debug)]
 pub enum VstState {
     Loading,
@@ -643,7 +648,14 @@ impl FxManager {
                 if s.slot.failed.get() {
                     fails = s.fails + 1;
                     if fails >= 2 {
-                        return false; // known-bad set; wire without the rack
+                        // Known-bad set: wire without the rack, and say so
+                        // instead of leaving the rows "loading" forever.
+                        for rt in &mut s.runtime {
+                            if !matches!(rt.state, VstState::Failed(_)) {
+                                rt.state = VstState::Failed(RACK_CRASHING.to_string());
+                            }
+                        }
+                        return false;
                     }
                 }
             } else if s.can_edit() {
