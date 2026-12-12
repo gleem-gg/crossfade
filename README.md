@@ -262,9 +262,14 @@ gdbus call --session --dest gg.gleem.Crossfade \
   --method gg.gleem.Crossfade.Mixer1.SetMasterVolume monitor 0.5
 ```
 
-`GetVolumes` returns the whole mixer state as JSON, and the
-`StateChanged` signal fires (debounced) after any change — subscribe and
-re-query to keep an external display in sync.
+`GetVolumes` returns the whole mixer state as JSON (per channel: id, name,
+color, input kind, fader linking, and volume/mute for every mix), and the
+`StateChanged` signal fires within about 50 ms of any change — subscribe and
+re-query to keep an external display in sync. `GetLevels` returns the latest
+meter peaks as JSON (`{"channels": {"<id>": [l, r]}, "monitor": […],
+"stream": […], "vod": […]}`, linear 0..1, one value per audio channel); poll
+it while you draw a level meter. Crossfade's own meters show these peaks on a
+−60..0 dBFS scale.
 
 ## How it works
 

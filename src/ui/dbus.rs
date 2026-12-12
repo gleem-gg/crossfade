@@ -4,22 +4,30 @@
 //! stream-deck software, desktop widgets, plain scripts — drive the mixer
 //! through it; every method funnels into the same `ControlAction` core the
 //! MIDI dispatch uses. The parameterless `StateChanged` signal fires
-//! (debounced) after any mixer change; clients re-query via `GetVolumes`.
+//! (coalesced, ~50 ms) after any mixer change; clients re-query via
+//! `GetVolumes`. `GetLevels` serves the latest meter peaks for clients that
+//! draw their own level meters; it is meant to be polled.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
 
-use crate::audio::Mix;
+use crate::audio::{LevelTarget, Mix};
 use crate::config::{Assignment, Config};
 
 use super::window::ControlAction;
 
+/// Latest peak levels per meter (linear 0..1, one value per audio channel),
+/// as last reported by the audio backend.
+pub type LevelCache = Rc<RefCell<HashMap<LevelTarget, Vec<f64>>>>;
+
 pub struct DbusDeps {
     pub config: Rc<RefCell<Config>>,
     pub perform: Rc<dyn Fn(ControlAction)>,
+    pub levels: LevelCache,
 }
 
 const IFACE: &str = "gg.gleem.Crossfade.Mixer1";
@@ -32,6 +40,9 @@ const INTROSPECTION_XML: &str = r#"
       <arg type="a(tss)" name="channels" direction="out"/>
     </method>
     <method name="GetVolumes">
+      <arg type="s" name="json" direction="out"/>
+    </method>
+    <method name="GetLevels">
       <arg type="s" name="json" direction="out"/>
     </method>
     <method name="SetChannelVolume">
@@ -113,6 +124,17 @@ fn master_muted(cfg: &Config, mix: Mix) -> bool {
     }
 }
 
+/// The D-Bus name of a channel's input kind.
+fn kind_name(assignment: Option<&Assignment>) -> &'static str {
+    match assignment {
+        Some(Assignment::Source { .. }) => "source",
+        Some(Assignment::App { .. }) => "app",
+        Some(Assignment::CatchAll) => "catch_all",
+        Some(Assignment::Virtual) => "virtual",
+        None => "none",
+    }
+}
+
 fn handle(
     deps: &Rc<DbusDeps>,
     method: &str,
@@ -130,13 +152,7 @@ fn handle(
                 .channels
                 .iter()
                 .map(|c| {
-                    let kind = match &c.assignment {
-                        Some(Assignment::Source { .. }) => "source",
-                        Some(Assignment::App { .. }) => "app",
-                        Some(Assignment::CatchAll) => "catch_all",
-                        Some(Assignment::Virtual) => "virtual",
-                        None => "none",
-                    };
+                    let kind = kind_name(c.assignment.as_ref());
                     (c.id, c.name.clone(), kind.to_string())
                 })
                 .collect();
@@ -152,6 +168,8 @@ fn handle(
                     "id": c.id,
                     "name": c.name,
                     "color": c.color,
+                    "kind": kind_name(c.assignment.as_ref()),
+                    "linked": c.linked,
                     "monitor": mix_state(c.monitor_volume, c.monitor_muted),
                     "stream": mix_state(c.stream_volume, c.stream_muted),
                     "vod": mix_state(c.vod_volume, c.vod_muted),
@@ -163,6 +181,28 @@ fn handle(
                 },
                 "vod_mix_enabled": cfg.vod_mix_enabled,
                 "active_midi_profile": cfg.midi.active_profile,
+            });
+            invocation.return_value(Some(&(json.to_string(),).to_variant()));
+        }
+        "GetLevels" => {
+            let cfg = deps.config.borrow();
+            let levels = deps.levels.borrow();
+            let get = |target: LevelTarget| levels.get(&target).cloned().unwrap_or_default();
+            let channels: serde_json::Map<String, serde_json::Value> = cfg
+                .channels
+                .iter()
+                .map(|c| (c.id.to_string(), get(LevelTarget::Channel(c.id)).into()))
+                .collect();
+            let vod = if cfg.vod_mix_enabled {
+                get(LevelTarget::VodMix)
+            } else {
+                Vec::new()
+            };
+            let json = serde_json::json!({
+                "channels": channels,
+                "monitor": get(LevelTarget::MonitorMix),
+                "stream": get(LevelTarget::StreamMix),
+                "vod": vod,
             });
             invocation.return_value(Some(&(json.to_string(),).to_variant()));
         }

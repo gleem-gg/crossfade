@@ -60,6 +60,10 @@ struct App {
     stack: gtk::Stack,
     error_page: adw::StatusPage,
     save_pending: Cell<bool>,
+    /// A D-Bus StateChanged emission is scheduled (coalesces bursts).
+    notify_pending: Cell<bool>,
+    /// Latest peak levels per meter, served to D-Bus clients (`GetLevels`).
+    levels: dbus::LevelCache,
     /// Per-channel edit counter used to debounce rename → sink rebuild.
     rename_epoch: RefCell<HashMap<u64, u64>>,
     /// The open effects dialog (channel id + hooks), so VST rack load
@@ -258,6 +262,8 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
         stack,
         error_page,
         save_pending: Cell::new(false),
+        notify_pending: Cell::new(false),
+        levels: Rc::new(RefCell::new(HashMap::new())),
         rename_epoch: RefCell::new(HashMap::new()),
         #[cfg(target_os = "linux")]
         fx_dialog: RefCell::new(None),
@@ -289,6 +295,7 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
             dbus::DbusDeps {
                 config: app.config.clone(),
                 perform: perform_action.clone(),
+                levels: app.levels.clone(),
             },
         );
         let present: Rc<dyn Fn()> = {
@@ -347,6 +354,10 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
 // ---- Persistence -----------------------------------------------------------
 
 fn schedule_save(app: &Rc<App>) {
+    // Every state mutation funnels through here, so this doubles as the
+    // trigger for the D-Bus change notification, which runs on its own,
+    // much shorter timer so remote surfaces follow the GUI closely.
+    schedule_notify(app);
     if app.save_pending.replace(true) {
         return;
     }
@@ -354,15 +365,26 @@ fn schedule_save(app: &Rc<App>) {
     glib::timeout_add_local_once(Duration::from_millis(700), move || {
         app.save_pending.set(false);
         app.config.borrow().save();
-        // Every state mutation funnels through here, so this doubles as the
-        // (coalesced) D-Bus change notification.
-        let signal = app.dbus_signal.borrow().clone();
-        if let Some(signal) = signal {
-            signal();
-        }
         let tray = app.tray.borrow().clone();
         if let Some(tray) = tray {
             tray();
+        }
+    });
+}
+
+/// Emit the D-Bus `StateChanged` signal shortly after a change, coalescing
+/// bursts (a dragged fader) into one emission per `NOTIFY_DELAY`.
+fn schedule_notify(app: &Rc<App>) {
+    const NOTIFY_DELAY: Duration = Duration::from_millis(50);
+    if app.notify_pending.replace(true) {
+        return;
+    }
+    let app = app.clone();
+    glib::timeout_add_local_once(NOTIFY_DELAY, move || {
+        app.notify_pending.set(false);
+        let signal = app.dbus_signal.borrow().clone();
+        if let Some(signal) = signal {
+            signal();
         }
     });
 }
@@ -398,7 +420,9 @@ fn wire_audio_events(app: &Rc<App>) {
                     refresh();
                 }
             }
-            AudioEvent::Level(target, v) => match target {
+            AudioEvent::Level(target, v) => {
+                app.levels.borrow_mut().insert(target, v.clone());
+                match target {
                 LevelTarget::Channel(id) => {
                     if let Some((_, strip)) =
                         app.strips.borrow().iter().find(|(cid, _)| *cid == id)
@@ -409,7 +433,8 @@ fn wire_audio_events(app: &Rc<App>) {
                 LevelTarget::MonitorMix => app.outputs.monitor_level.set_levels(&v),
                 LevelTarget::StreamMix => app.outputs.stream_level.set_levels(&v),
                 LevelTarget::VodMix => app.outputs.vod_level.set_levels(&v),
-            },
+                }
+            }
             #[cfg(target_os = "linux")]
             AudioEvent::VstChanged(id) => {
                 let hooks = app
