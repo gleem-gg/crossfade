@@ -605,11 +605,11 @@ impl State {
                     };
                     self.buses.push(bus);
                 }
-                // Sends into removed mixes are forgotten with them.
-                let ids: Vec<MixId> = self.buses.iter().map(|b| b.id).collect();
-                for input in self.inputs.values_mut() {
-                    input.sends.retain(|mix, _| ids.contains(mix));
-                }
+                // Sends are kept even for mixes without a bus: a microphone
+                // mix that only gets its bus later (a driver with more
+                // microphones appeared) must play at the levels already
+                // sent. Sends into removed mixes go silent with the next
+                // SetGains, which no longer lists them.
             }
             Command::SetMasterGain { mix, gain } => {
                 if let Some(bus) = self.buses.iter_mut().find(|b| b.id == mix) {

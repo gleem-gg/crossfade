@@ -533,24 +533,32 @@ impl WasapiManager {
         self.send_mixes();
     }
 
-    /// How many microphone mixes the driver can carry: as many virtual
-    /// microphones as it exposes (older drivers have two).
+    /// How many microphone mixes the driver can carry: all `MAX_MICS` once
+    /// any microphone of the pool shows up, two for drivers from before
+    /// it. Judged by the driver's generation, not by counting endpoints: a
+    /// microphone the user disabled in Sound settings, or one that has not
+    /// enumerated yet during a driver restart, is still there.
     pub fn max_virtual_mics(&self) -> Option<usize> {
-        let present = self
-            .inner
-            .borrow()
-            .endpoints
-            .iter()
-            .filter(|e| matches!(e.role, Some(DriverRole::Mic(_))))
-            .count();
-        Some(if present == 0 { MAX_MICS } else { present })
+        let inner = self.inner.borrow();
+        let mics = || {
+            inner.endpoints.iter().filter_map(|e| match e.role {
+                Some(DriverRole::Mic(s)) => Some(s),
+                _ => None,
+            })
+        };
+        let legacy = mics().next().is_some() && mics().all(|s| s < 2);
+        Some(if legacy { 2 } else { MAX_MICS })
     }
 
     /// Give every microphone mix a mic slot, keeping previous assignments
-    /// so apps keep finding their microphone. The Stream mix always owns
-    /// slot 0 ("Crossfade Stream Mix"); slot 1 ("Crossfade VOD Mix") goes
-    /// to the VOD mix, and to other mixes only when every other slot is
-    /// taken, so its default name rarely shows on the wrong mix.
+    /// so apps keep finding their microphone — also while that endpoint is
+    /// missing (disabled, not enumerated yet, an older driver): dropping
+    /// the slot would move the mix to another microphone for good. The
+    /// Stream mix always owns slot 0 ("Crossfade Stream Mix"); slot 1
+    /// ("Crossfade VOD Mix") goes to the VOD mix, and to other mixes only
+    /// when every other slot is taken, so its default name rarely shows on
+    /// the wrong mix. New slots are only handed out within what the driver
+    /// can carry.
     fn assign_mic_slots(&self) {
         let available = self.max_virtual_mics().unwrap_or(MAX_MICS).min(MAX_MICS);
         let inner = self.inner.borrow();
@@ -569,7 +577,7 @@ impl WasapiManager {
                 continue;
             }
             match m.mic_slot {
-                Some(s) if (s as usize) < available && !used[s as usize] => used[s as usize] = true,
+                Some(s) if (s as usize) < MAX_MICS && !used[s as usize] => used[s as usize] = true,
                 _ => m.mic_slot = None,
             }
         }
@@ -885,8 +893,14 @@ impl WasapiManager {
         };
         match &m.kind {
             MixKind::VirtualMic => {
-                if m.mic_slot.is_none() {
-                    return "No free virtual microphone".to_string();
+                let capacity = self.max_virtual_mics().unwrap_or(MAX_MICS);
+                match m.mic_slot {
+                    None => return "No free virtual microphone".to_string(),
+                    // Kept from a driver with more microphones.
+                    Some(s) if s as usize >= capacity => {
+                        return "Needs the updated Crossfade driver".to_string();
+                    }
+                    Some(_) => {}
                 }
                 // The endpoint's name once the naming service renamed it;
                 // until then (or without the service) what it will be.

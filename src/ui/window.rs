@@ -636,7 +636,19 @@ fn perform(app: &Rc<App>, action: ControlAction) {
     }
 }
 
-/// Set a channel's send level. A linked channel moves every send.
+/// The sends a channel's link ties together: the mixes the current view
+/// shows. Simple view leaves the mixes only Advanced view shows alone, so
+/// a link never moves a level the user cannot see.
+fn linked_mixes(cfg: &Config) -> Vec<MixId> {
+    if cfg.ui.advanced {
+        cfg.mixes.iter().map(|m| m.id).collect()
+    } else {
+        cfg.simple_mixes().iter().map(|m| m.id).collect()
+    }
+}
+
+/// Set a channel's send level. A linked channel moves every linked send
+/// along (see `linked_mixes`).
 fn set_send_volume(app: &Rc<App>, id: u64, mix: MixId, value: f64) {
     let value = value.clamp(0.0, 1.0);
     let changed: Vec<MixId> = {
@@ -644,11 +656,17 @@ fn set_send_volume(app: &Rc<App>, id: u64, mix: MixId, value: f64) {
         if cfg.mix(mix).is_none() {
             return;
         }
-        let ids: Vec<MixId> = cfg.mixes.iter().map(|m| m.id).collect();
+        let linked = linked_mixes(&cfg);
         let Some(ch) = cfg.channel_mut(id) else {
             return;
         };
-        let targets = if ch.linked { ids } else { vec![mix] };
+        // A send outside the linked set (e.g. a MIDI fader on a mix Simple
+        // view hides) moves alone.
+        let targets = if ch.linked && linked.contains(&mix) {
+            linked
+        } else {
+            vec![mix]
+        };
         targets
             .into_iter()
             .filter(|m| {
@@ -665,7 +683,7 @@ fn set_send_volume(app: &Rc<App>, id: u64, mix: MixId, value: f64) {
     for m in changed {
         app.manager.apply_channel_mix(id, m);
     }
-    sync_values(app);
+    sync_channel(app, id);
     schedule_save(app);
 }
 
@@ -684,13 +702,13 @@ fn set_send_mute(app: &Rc<App>, id: u64, mix: MixId, muted: Option<bool>) {
         if send.muted == muted {
             drop(cfg);
             // Still resync: a widget may show a state the config rejected.
-            sync_values(app);
+            sync_channel(app, id);
             return;
         }
         send.muted = muted;
     }
     app.manager.apply_channel_mix(id, mix);
-    sync_values(app);
+    sync_channel(app, id);
     schedule_save(app);
     refresh_leds(app);
 }
@@ -708,7 +726,7 @@ fn set_master_volume(app: &Rc<App>, mix: MixId, value: f64) {
         m.volume = value;
     }
     app.manager.apply_master(mix);
-    sync_values(app);
+    sync_masters(app);
     schedule_save(app);
 }
 
@@ -725,12 +743,13 @@ fn set_master_mute(app: &Rc<App>, mix: MixId, muted: Option<bool>) {
         m.muted = muted;
     }
     app.manager.apply_master(mix);
-    sync_values(app);
+    sync_masters(app);
     schedule_save(app);
     refresh_leds(app);
 }
 
-/// Link or unlink a channel's sends. Linking levels every send to the mix
+/// Link or unlink a channel's sends. Linking levels every linked send (see
+/// `linked_mixes`) to the mix
 /// the user is looking at (the focused one in Advanced view, the first
 /// fader in Simple view).
 fn set_linked(app: &Rc<App>, id: u64, linked: bool) {
@@ -751,7 +770,7 @@ fn set_linked(app: &Rc<App>, id: u64, linked: bool) {
     if linked {
         set_send_volume(app, id, lead.0, lead.1);
     }
-    sync_values(app);
+    sync_channel(app, id);
     schedule_save(app);
 }
 
@@ -1382,16 +1401,24 @@ fn rebuild_matrix(app: &Rc<App>) {
     );
 }
 
-/// Push every level from the config into every view.
-fn sync_values(app: &Rc<App>) {
+/// Push one channel's sends into every view showing them. Runs on every
+/// fader tick, so it touches only that channel's widgets.
+fn sync_channel(app: &Rc<App>, id: u64) {
     let cfg = app.config.borrow();
-    for (id, strip) in app.strips.borrow().iter() {
-        if let Some(ch) = cfg.channel(*id) {
-            strip.load_config(ch);
-        }
+    let Some(ch) = cfg.channel(id) else {
+        return;
+    };
+    if let Some((_, strip)) = app.strips.borrow().iter().find(|(cid, _)| *cid == id) {
+        strip.load_config(ch);
     }
+    app.matrix.load_channel(&cfg, id);
+}
+
+/// Push the mixes' master levels into every view showing them.
+fn sync_masters(app: &Rc<App>) {
+    let cfg = app.config.borrow();
     app.outputs.load_config(&cfg);
-    app.matrix.load_config(&cfg);
+    app.matrix.load_masters(&cfg);
     app.mix_header.load_config(&cfg);
 }
 
@@ -1830,11 +1857,12 @@ fn wire_strip(app: &Rc<App>, strip: &ChannelStrip, id: u64) {
                 ch.name = text;
             }
             schedule_save(&app);
+            // The sidebar update also renames the channel in the matrix.
             update_sidebar(&app);
             rebuild_add_menu(&app);
-            rebuild_matrix(&app);
-            // Virtual/App channels expose a device named after the channel;
-            // rebuild the channel sink once the user stops typing.
+            // Once the user stops typing: Virtual/App channels expose a
+            // device named after the channel, so rebuild the channel sink;
+            // and rebuild the matrix for the tooltips naming the channel.
             let epoch = {
                 let mut epochs = app.rename_epoch.borrow_mut();
                 let e = epochs.entry(id).or_insert(0);
@@ -1855,6 +1883,7 @@ fn wire_strip(app: &Rc<App>, strip: &ChannelStrip, id: u64) {
                 if needs_sink {
                     app.manager.rebuild_channel(id);
                 }
+                rebuild_matrix(&app);
             });
         });
     }

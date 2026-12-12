@@ -596,6 +596,21 @@ pub enum MidiTarget {
     SelectProfile { profile: u64 },
 }
 
+impl MidiTarget {
+    /// Whether a pre-0.11 build can read this target: it knows only the
+    /// Monitor, Stream and VOD mixes, and fails to load the whole config
+    /// on any other mix id.
+    fn legacy_readable(&self) -> bool {
+        match self {
+            MidiTarget::ChannelVolume { mix, .. }
+            | MidiTarget::ChannelMute { mix, .. }
+            | MidiTarget::MasterVolume { mix }
+            | MidiTarget::MasterMute { mix } => *mix <= MixId::VOD,
+            MidiTarget::ChannelColor { .. } | MidiTarget::SelectProfile { .. } => true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MidiBinding {
     pub source: MidiSource,
@@ -611,6 +626,12 @@ pub struct MidiProfile {
     pub id: u64,
     pub name: String,
     pub bindings: Vec<MidiBinding>,
+    /// On disk only: the bindings a pre-0.11 build cannot read (see
+    /// [`MidiTarget::legacy_readable`]), kept apart so a downgrade skips
+    /// them instead of discarding the whole config. Merged back into
+    /// `bindings` on load.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mix_bindings: Vec<MidiBinding>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -627,6 +648,9 @@ pub struct MidiConfig {
     pub active_profile: u64,
     /// Profile-select pads, active regardless of the current profile.
     pub global_bindings: Vec<MidiBinding>,
+    /// On disk only, like [`MidiProfile::mix_bindings`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub global_mix_bindings: Vec<MidiBinding>,
     /// Light up note-bound pads (mute state, active profile) by sending
     /// note-ons back to the controller.
     pub led_feedback: bool,
@@ -648,6 +672,7 @@ impl Default for MidiConfig {
             }],
             active_profile: 1,
             global_bindings: Vec::new(),
+            global_mix_bindings: Vec::new(),
             led_feedback: true,
             on_velocity: 127,
             off_velocity: 0,
@@ -963,6 +988,13 @@ impl Config {
         if cfg.midi.profiles.is_empty() {
             cfg.midi.profiles = MidiConfig::default().profiles;
         }
+        // Bindings saved apart for older builds (see `mirror_legacy`).
+        for p in &mut cfg.midi.profiles {
+            let extra = std::mem::take(&mut p.mix_bindings);
+            p.bindings.extend(extra);
+        }
+        let extra = std::mem::take(&mut cfg.midi.global_mix_bindings);
+        cfg.midi.global_bindings.extend(extra);
         let mut seen_p: HashSet<u64> = HashSet::new();
         let mut max_p = 0;
         for p in &mut cfg.midi.profiles {
@@ -1175,7 +1207,8 @@ impl Config {
     }
 
     /// Write the Monitor/Stream/VOD state into the pre-0.11 fields, so an
-    /// older build reading this file keeps the levels.
+    /// older build reading this file keeps the levels, and move MIDI
+    /// bindings it could not parse out of its way.
     fn mirror_legacy(&mut self) {
         let level = |mix: Option<&MixConfig>, fallback: (f64, bool)| {
             mix.map_or(fallback, |m| (m.volume, m.muted))
@@ -1209,6 +1242,20 @@ impl Config {
                 ch.legacy_vod_muted = v.muted;
             }
         }
+        // An older build cannot parse bindings to user-defined mixes; one
+        // in `bindings` would make it drop the entire file for defaults.
+        for p in &mut self.midi.profiles {
+            let (keep, extra) = std::mem::take(&mut p.bindings)
+                .into_iter()
+                .partition(|b| b.target.legacy_readable());
+            p.bindings = keep;
+            p.mix_bindings = extra;
+        }
+        let (keep, extra) = std::mem::take(&mut self.midi.global_bindings)
+            .into_iter()
+            .partition(|b| b.target.legacy_readable());
+        self.midi.global_bindings = keep;
+        self.midi.global_mix_bindings = extra;
     }
 
     pub fn mix(&self, id: MixId) -> Option<&MixConfig> {
@@ -1495,6 +1542,47 @@ mod tests {
     }
 
     #[test]
+    fn bindings_to_new_mixes_stay_out_of_older_builds_way() {
+        let mut cfg = Config::default();
+        let discord = cfg.add_mix("Discord Mix", MixKind::VirtualMic, None, None).unwrap();
+        let source = |number| MidiSource {
+            device: "APC".to_string(),
+            channel: 0,
+            kind: MidiKind::Cc,
+            number,
+        };
+        cfg.midi.profiles[0].bindings = vec![
+            MidiBinding {
+                source: source(48),
+                target: MidiTarget::ChannelVolume { id: 1, mix: MixId::STREAM },
+            },
+            MidiBinding {
+                source: source(49),
+                target: MidiTarget::MasterVolume { mix: discord },
+            },
+        ];
+        let mut out = cfg.clone();
+        out.mirror_legacy();
+        let json = serde_json::to_value(&out).unwrap();
+        // What a pre-0.11 build reads holds only mixes it knows.
+        let legacy = &json["midi"]["profiles"][0]["bindings"];
+        assert_eq!(legacy.as_array().unwrap().len(), 1);
+        assert_eq!(legacy[0]["target"]["mix"], "stream");
+        // This build gets both back.
+        let again = serde_json::from_value::<Config>(json).unwrap().normalized();
+        let targets: Vec<MidiTarget> =
+            again.midi.profiles[0].bindings.iter().map(|b| b.target).collect();
+        assert_eq!(
+            targets,
+            [
+                MidiTarget::ChannelVolume { id: 1, mix: MixId::STREAM },
+                MidiTarget::MasterVolume { mix: discord },
+            ]
+        );
+        assert!(again.midi.profiles[0].mix_bindings.is_empty());
+    }
+
+    #[test]
     fn mixes_are_added_and_removed_with_their_sends() {
         let mut cfg = Config::default();
         assert_eq!(cfg.mixes.len(), 2);
@@ -1516,7 +1604,7 @@ mod tests {
         // Mix ids are never reused, and the built-in mixes stay.
         assert!(!cfg.remove_mix(MixId::STREAM));
         assert!(cfg.remove_mix(discord));
-        assert!(cfg.channel(1).unwrap().sends.get(&discord).is_none());
+        assert!(!cfg.channel(1).unwrap().sends.contains_key(&discord));
         let next = cfg.add_mix("", MixKind::Output { device: None }, None, None).unwrap();
         assert_eq!(next, MixId(4));
         assert_eq!(cfg.mix(next).unwrap().name, "Mix 4");
