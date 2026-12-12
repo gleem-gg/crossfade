@@ -308,9 +308,20 @@ bool InstallService()
     GetModuleFileNameW(nullptr, self, MAX_PATH);
     std::wstring dir = target.substr(0, target.rfind(L'\\'));
     CreateDirectoryW(dir.c_str(), nullptr);
-    if (_wcsicmp(self, target.c_str()) != 0 && !CopyFileW(self, target.c_str(), FALSE)) {
-        fwprintf(stderr, L"Could not copy the service to %s (0x%08lx).\n", target.c_str(),
-                 GetLastError());
+    // The stopped service's process can hold the executable open a moment
+    // longer.
+    bool copied = _wcsicmp(self, target.c_str()) == 0;
+    DWORD error = 0;
+    for (int i = 0; !copied && i < 50; i++) {
+        copied = CopyFileW(self, target.c_str(), FALSE) != FALSE;
+        error = GetLastError();
+        if (copied || error != ERROR_SHARING_VIOLATION) {
+            break;
+        }
+        Sleep(100);
+    }
+    if (!copied) {
+        fwprintf(stderr, L"Could not copy the service to %s (0x%08lx).\n", target.c_str(), error);
         if (service) CloseServiceHandle(service);
         CloseServiceHandle(scm);
         return false;
