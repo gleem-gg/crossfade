@@ -13,6 +13,7 @@ use crate::config::{
 };
 use crate::midi::{MidiEvent, MidiManager};
 
+use super::channel_settings;
 use super::channel_strip::{ChannelStrip, StripLayout};
 use super::dbus;
 #[cfg(target_os = "linux")]
@@ -24,6 +25,8 @@ use super::midi as midi_ui;
 use super::mix_dialog::{self, MixDialogDeps, MixRequest};
 use super::mix_list::{self, MixHeader, MixList};
 use super::outputs::{OutputsPanel, SinkItems};
+#[cfg(target_os = "linux")]
+use super::preferences;
 use super::setup;
 use super::sidebar::Sidebar;
 use super::tray;
@@ -257,6 +260,10 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
     menu_settings.append(Some("Start at Login"), Some("win.autostart"));
     menu.append_section(None, &menu_settings);
     let menu_general = gio::Menu::new();
+    // Latency settings only exist for the PipeWire backend.
+    if cfg!(target_os = "linux") {
+        menu_general.append(Some("Preferences"), Some("win.preferences"));
+    }
     menu_general.append(Some("About"), Some("win.about"));
     menu_general.append(Some("Quit"), Some("app.quit"));
     menu.append_section(None, &menu_general);
@@ -2005,6 +2012,54 @@ fn wire_strip(app: &Rc<App>, strip: &ChannelStrip, id: u64) {
     }
 }
 
+// ---- Channel settings and preferences ----------------------------------------------
+
+fn open_channel_settings(app: &Rc<App>, id: u64) {
+    let Some(window) = app.window.upgrade() else {
+        return;
+    };
+    let on_changed: Rc<dyn Fn()> = {
+        let app = app.clone();
+        Rc::new(move || {
+            schedule_save(&app);
+            let cfg = app.config.borrow();
+            if let Some(ch) = cfg.channel(id)
+                && let Some((_, strip)) = app.strips.borrow().iter().find(|(cid, _)| *cid == id)
+            {
+                strip.update_fx_indicator(ch);
+            }
+        })
+    };
+    channel_settings::open(
+        &window,
+        channel_settings::ChannelSettingsDeps {
+            config: app.config.clone(),
+            manager: app.manager.clone(),
+            on_changed,
+        },
+        id,
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn open_preferences(app: &Rc<App>) {
+    let Some(window) = app.window.upgrade() else {
+        return;
+    };
+    let on_changed: Rc<dyn Fn()> = {
+        let app = app.clone();
+        Rc::new(move || schedule_save(&app))
+    };
+    preferences::open(
+        &window,
+        preferences::PreferencesDeps {
+            config: app.config.clone(),
+            manager: app.manager.clone(),
+            on_changed,
+        },
+    );
+}
+
 // ---- Outputs section -----------------------------------------------------------
 
 fn wire_outputs(app: &Rc<App>) {
@@ -2266,6 +2321,26 @@ fn wire_actions(app: &Rc<App>, window: &adw::ApplicationWindow) {
         });
     }
     window.add_action(&remove_mix);
+
+    let channel_settings =
+        gio::SimpleAction::new("channel-settings", Some(glib::VariantTy::UINT64));
+    {
+        let app = app.clone();
+        channel_settings.connect_activate(move |_, param| {
+            if let Some(id) = param.and_then(|v| v.get::<u64>()) {
+                open_channel_settings(&app, id);
+            }
+        });
+    }
+    window.add_action(&channel_settings);
+
+    #[cfg(target_os = "linux")]
+    {
+        let preferences = gio::SimpleAction::new("preferences", None);
+        let app = app.clone();
+        preferences.connect_activate(move |_, _| open_preferences(&app));
+        window.add_action(&preferences);
+    }
 
     let midi_action = gio::SimpleAction::new("midi", None);
     {

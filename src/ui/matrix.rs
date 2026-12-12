@@ -296,6 +296,16 @@ impl Matrix {
                 });
             }
             head.append(&link);
+            let settings = gtk::Button::builder()
+                .icon_name("emblem-system-symbolic")
+                .valign(gtk::Align::Center)
+                .action_name("win.channel-settings")
+                .action_target(&ch.id.to_variant())
+                .tooltip_text(format!("{} Settings", ch.name))
+                .build();
+            settings.add_css_class("flat");
+            settings.add_css_class("circular");
+            head.append(&settings);
             self.grid.attach(&head, 0, row, 1, 1);
             self.meters.borrow_mut().insert(ch.id, meter);
             self.links.borrow_mut().insert(ch.id, link);

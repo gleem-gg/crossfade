@@ -39,11 +39,11 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 
 use self::devices::{Devices, Endpoint};
 use self::driver::{DriverRole, MAX_MICS, MAX_SLOTS};
-use self::engine::{Command, Engine, EngineEvent, InputSpec, MixOut};
+use self::engine::{Command, Engine, EngineEvent, InputSpec, MixOut, Processing};
 use self::policy::AppRouting;
 use self::sessions::Sessions;
 use super::{AudioEvent, MixId, SinkEntry, SourceEntry, is_elgato_wave, is_wave_xlr};
-use crate::config::{self, Assignment, Config, MixKind};
+use crate::config::{self, Assignment, Config, InputMap, MeterTap, MixKind};
 
 /// Sources that record a render endpoint ("monitors") are named with this
 /// prefix in front of the endpoint id.
@@ -235,7 +235,12 @@ impl WasapiManager {
         for ev in events {
             match ev {
                 EngineEvent::Levels(levels) => {
-                    for (target, v) in levels {
+                    for (target, mut v) in levels {
+                        // Post-fader channel meters: scale by the send.
+                        if let super::LevelTarget::Channel(id) = target {
+                            let g = self.inner.borrow().config.borrow().meter_gain(id);
+                            v.iter_mut().for_each(|p| *p = (*p * g).clamp(0.0, 1.0));
+                        }
                         self.emit(AudioEvent::Level(target, v));
                     }
                 }
@@ -483,8 +488,52 @@ impl WasapiManager {
         }
         self.send_input(id);
         self.send_gains(id);
+        self.send_processing(id);
         self.reconcile_apps();
         self.sync_endpoint_names();
+    }
+
+    /// Hand a channel's input conditioning, lip-sync delay and meter tap
+    /// to the engine.
+    fn send_processing(&self, id: u64) {
+        let processing = {
+            let inner = self.inner.borrow();
+            let cfg = inner.config.borrow();
+            let Some(c) = cfg.channel(id) else {
+                return;
+            };
+            let [l, r] = c.lane_gains();
+            Processing {
+                mono_from: match c.input_map {
+                    InputMap::Stereo => None,
+                    InputMap::Left => Some(0),
+                    InputMap::Right => Some(1),
+                },
+                gains: [l as f32, r as f32],
+                delay: (c.delay_ms * engine::RATE / 1000) as usize,
+                delayed: cfg.mixes.iter().map(|m| m.id).filter(|&m| cfg.delays_send(id, m)).collect(),
+                meter_input: c.meter_tap == MeterTap::Input,
+            }
+        };
+        self.send(Command::SetProcessing { id, processing });
+    }
+
+    /// Lip-sync delays (the engine has no loopback latency to configure).
+    pub fn apply_latency(&self) {
+        let ids: Vec<u64> = self.inner.borrow().config.borrow().channels.iter().map(|c| c.id).collect();
+        for id in ids {
+            self.send_processing(id);
+        }
+    }
+
+    /// Input mapping, gain, balance and polarity of a channel.
+    pub fn apply_conditioning(&self, id: u64) {
+        self.send_processing(id);
+    }
+
+    /// Point a channel's meter at its configured tap.
+    pub fn apply_meter_tap(&self, id: u64) {
+        self.send_processing(id);
     }
 
     pub fn apply_channel_mix(&self, id: u64, _mix: MixId) {
@@ -524,6 +573,9 @@ impl WasapiManager {
             self.apply_master(mix);
         }
         self.all_gains();
+        // Which mixes a channel's lip-sync delay applies to depends on
+        // their kind.
+        self.apply_latency();
         self.sync_endpoint_names();
     }
 
