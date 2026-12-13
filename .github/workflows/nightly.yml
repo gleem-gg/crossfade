@@ -129,7 +129,11 @@ jobs:
         run: |
           cd packaging/windows/build
           installer="GleemCrossfade-$VERSION-setup.exe"
-          sha256sum "$installer" > SHA256SUMS
+          # The same installer under a fixed name, so one link always serves
+          # the newest build: releases/download/nightly/GleemCrossfade-nightly-setup.exe
+          fixed="GleemCrossfade-nightly-setup.exe"
+          cp "$installer" "$fixed"
+          sha256sum "$installer" "$fixed" > SHA256SUMS
 
           previous=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-pre-releases \
             --json tagName,isLatest -q '.[] | select(.isLatest) | .tagName')
@@ -139,6 +143,8 @@ jobs:
           > [!WARNING]
           > The Crossfade audio driver in this build is **test-signed**. Its virtual microphones and channel outputs only work on machines in Windows test-signing mode (Secure Boot off), which some anti-cheat software refuses to run with. Without it, the installer reports that the driver could not be set up. See [driver/README.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/driver/README.md#installing-a-development-build).
 
+          Always the newest nightly: https://github.com/$GITHUB_REPOSITORY/releases/download/nightly/$fixed
+
           Changes since $previous: https://github.com/$GITHUB_REPOSITORY/compare/$previous...$GITHUB_SHA
           EOF
 
@@ -146,4 +152,4 @@ jobs:
           gh release create nightly -R "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --prerelease --latest=false \
             --title "Nightly $DATE ($SHORT)" --notes-file notes.md \
-            "$installer" SHA256SUMS
+            "$installer" "$fixed" SHA256SUMS
