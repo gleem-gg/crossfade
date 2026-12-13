@@ -59,7 +59,17 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [Run]
 Filename: "{app}\bin\gleem-crossfade.exe"; Description: "Launch Gleem Crossfade"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
+[InstallDelete]
+; Session bus files renamed in place while another app still used the bus
+; (see ReleaseSessionBus).
+Type: files; Name: "{app}\bin\*.bus-old"
+
 [UninstallDelete]
+; A session bus that outlives the uninstall (other GLib apps still use it)
+; runs with bin\ as its working directory (GLib starts it there), so an
+; empty bin\ stays until that bus exits.
+Type: files; Name: "{app}\bin\*.bus-old"
+Type: dirifempty; Name: "{app}\bin"
 ; Inno Setup only removes folders it created; also remove the install
 ; folder when it predates the installation (e.g. the naming service was set
 ; up by hand) but is empty once everything else is gone.
@@ -80,10 +90,58 @@ var
 
 // Ask a running Crossfade to quit (it saves, unloads its devices and
 // clears per-app routes), wait for it, and only force it as a last resort.
+// GLib on Windows runs one session bus per user: gdbus.exe, started by
+// whichever GLib app needed it first, from that app's folder. When that is
+// our bin\, it holds files there. With no clients left it exits on its own a
+// few seconds later. If other GLib apps (Gleem Demilune, ...) are still
+// connected it never exits, and stopping it would make all of them exit too
+// (GLib closes the app with the bus connection). So, instead of stopping it,
+// move its files out of the way: running images can be moved on the same
+// volume, and the bus keeps running from the moved copies. Elsewhere they
+// are renamed in place to *.bus-old, which the next install deletes.
+// Kept in step with Gleem Demilune's installer, which shares the bus.
+procedure ReleaseSessionBus(const BinDir: String);
+var
+  Script: String;
+  ResultCode: Integer;
+begin
+  Script := ExpandConstant('{%TEMP}\gleem-crossfade-release-bus.ps1');
+  SaveStringToFile(Script,
+    'param([string]$Bin)' + #13#10 +
+    '$bin = [IO.Path]::GetFullPath($Bin).TrimEnd("\") + "\"' + #13#10 +
+    'Get-ChildItem $env:TEMP -Directory -Filter "gleem-crossfade-bus-*" -ErrorAction SilentlyContinue |' +
+    ' Remove-Item -Recurse -Force -ErrorAction SilentlyContinue' + #13#10 +
+    '$bus = @(Get-Process gdbus -ErrorAction SilentlyContinue | Where-Object {' +
+    ' $_.Path -and $_.Path.StartsWith($bin, [StringComparison]::OrdinalIgnoreCase) })' + #13#10 +
+    'if (-not $bus) { exit 0 }' + #13#10 +
+    '$bus | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue' + #13#10 +
+    'foreach ($p in $bus) {' + #13#10 +
+    '  if ($p.HasExited) { continue }' + #13#10 +
+    // Windows keeps reporting the paths the files had when they were loaded,
+    // also after an earlier install moved them; only files that cannot be
+    // opened exclusively for writing are really the bus's. (A loaded image
+    // can still be opened exclusively for reading.)
+    '  $files = @($p.Path) + @($p.Modules | ForEach-Object FileName) | Where-Object {' +
+    ' $_ -and $_.StartsWith($bin, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $_) } |' +
+    ' Select-Object -Unique | Where-Object {' +
+    ' try { [IO.File]::Open($_, "Open", "ReadWrite", "None").Dispose(); $false } catch { $true } }' + #13#10 +
+    '  if (-not $files) { continue }' + #13#10 +
+    '  $dest = Join-Path $env:TEMP ("gleem-crossfade-bus-" + $p.Id + "-" + [DateTime]::Now.Ticks)' + #13#10 +
+    '  New-Item -ItemType Directory -Force $dest | Out-Null' + #13#10 +
+    '  foreach ($f in $files) {' + #13#10 +
+    '    try { Move-Item -LiteralPath $f -Destination $dest -Force -ErrorAction Stop }' + #13#10 +
+    '    catch { Rename-Item -LiteralPath $f -NewName ((Split-Path $f -Leaf) + ".bus-old") -ErrorAction SilentlyContinue }' + #13#10 +
+    '  }' + #13#10 +
+    '}' + #13#10, False);
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -ExecutionPolicy Bypass -File "' + Script + '" -Bin "' + BinDir + '"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  DeleteFile(Script);
+end;
+
 procedure QuitRunningCrossfade(const Exe: String);
 var
   ResultCode: Integer;
-  BinDir: String;
 begin
   if FileExists(Exe) then
     Exec(Exe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -92,19 +150,8 @@ begin
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM gleem-crossfade.exe', '', SW_HIDE,
     ewWaitUntilTerminated, ResultCode);
-  // GLib autolaunched bin\gdbus.exe as the session bus. It exits on its own
-  // a few seconds after its last client but holds its files until then, so
-  // the upgrade or uninstall would hit locked files. Only a bus running from
-  // this install is touched, and other GLib apps may still use it, so give
-  // it time to exit before forcing it.
-  BinDir := ExtractFileDir(Exe);
-  StringChangeEx(BinDir, '''', '''''', True);
-  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -Command "$bus = Get-Process gdbus -ErrorAction SilentlyContinue | ' +
-    'Where-Object { $_.Path -like ''' + BinDir + '\*'' }; ' +
-    'if ($bus) { $bus | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue; ' +
-    '$bus | Stop-Process -Force -ErrorAction SilentlyContinue }"',
-    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // A session bus GLib started from bin\ holds files there (see above).
+  ReleaseSessionBus(ExtractFileDir(Exe));
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
