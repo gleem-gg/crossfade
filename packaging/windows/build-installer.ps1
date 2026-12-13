@@ -106,6 +106,10 @@ Copy-Item -Recurse "$GtkRoot\share\icons\Adwaita" $icons
 Copy-Item -Recurse "$GtkRoot\share\icons\hicolor" $icons
 $appIcons = New-Item -ItemType Directory -Force (Join-Path $icons 'hicolor\scalable\apps')
 Copy-Item (Join-Path $root 'data\icons\hicolor\scalable\apps\gg.gleem.Crossfade.svg') $appIcons
+# The bundle's hicolor icon-theme.cache predates the app's icon; rebuild it
+# so GTK does not trust a cache that lacks it.
+& "$GtkRoot\bin\gtk4-update-icon-cache.exe" --quiet --force --ignore-theme-index (Join-Path $icons 'hicolor')
+if ($LASTEXITCODE -ne 0) { throw 'gtk4-update-icon-cache failed' }
 
 # The driver package and its setup tool.
 $driverStage = New-Item -ItemType Directory -Force (Join-Path $stage 'driver')

@@ -83,6 +83,7 @@ var
 procedure QuitRunningCrossfade(const Exe: String);
 var
   ResultCode: Integer;
+  BinDir: String;
 begin
   if FileExists(Exe) then
     Exec(Exe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -91,6 +92,19 @@ begin
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM gleem-crossfade.exe', '', SW_HIDE,
     ewWaitUntilTerminated, ResultCode);
+  // GLib autolaunched bin\gdbus.exe as the session bus. It exits on its own
+  // a few seconds after its last client but holds its files until then, so
+  // the upgrade or uninstall would hit locked files. Only a bus running from
+  // this install is touched, and other GLib apps may still use it, so give
+  // it time to exit before forcing it.
+  BinDir := ExtractFileDir(Exe);
+  StringChangeEx(BinDir, '''', '''''', True);
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -Command "$bus = Get-Process gdbus -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.Path -like ''' + BinDir + '\*'' }; ' +
+    'if ($bus) { $bus | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue; ' +
+    '$bus | Stop-Process -Force -ErrorAction SilentlyContinue }"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
