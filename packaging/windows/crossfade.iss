@@ -5,6 +5,10 @@
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
+#ifndef FileVersion
+  ; VersionInfoVersion must be numeric; AppVersion may carry a suffix.
+  #define FileVersion AppVersion
+#endif
 #ifndef Stage
   #define Stage "build\stage"
 #endif
@@ -20,7 +24,7 @@ AppPublisher=Anikeen UG (haftungsbeschränkt) & Co. KG
 AppPublisherURL=https://gleem.gg/crossfade
 AppSupportURL=https://github.com/gleem-gg/crossfade
 AppCopyright=© 2026 Anikeen UG (haftungsbeschränkt) & Co. KG
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#FileVersion}
 DefaultDirName={autopf}\Gleem Crossfade
 DisableProgramGroupPage=yes
 ; Installing a driver needs administrator rights.

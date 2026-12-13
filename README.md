@@ -189,7 +189,10 @@ the same way Windows' *App volume and device preferences* does.
 
 The driver is not Microsoft-signed yet. Until it is, it only installs on
 machines in test-signing mode; see [driver/README.md](driver/README.md) for
-build and install steps. Effects on Windows are VST3 plugins, found in
+build and install steps. Untested nightly installers built from `main` are
+published as the [`nightly` prerelease](https://github.com/gleem-gg/crossfade/releases/tag/nightly)
+([direct download](https://github.com/gleem-gg/crossfade/releases/download/nightly/GleemCrossfade-nightly-setup.exe))
+and have the same limitation. Effects on Windows are VST3 plugins, found in
 `Common Files\VST3`, your own `AppData\Local\Programs\Common\VST3` and
 `%VST3_PATH%`; LV2 and VST2 plugins are Linux-only. The D-Bus API works on
 GLib's own session bus, which it starts automatically.

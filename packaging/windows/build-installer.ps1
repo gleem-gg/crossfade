@@ -9,16 +9,29 @@
 # Requirements: Rust, git, the gvsbuild GTK4 bundle in C:\gtk (or -GtkRoot),
 # Visual Studio 2022 Build Tools with the C++ workload and the WDK (for the
 # driver and dumpbin), and Inno Setup 6.
+#
+#   -Version        the version shown to users and in the file name
+#                   (default: Cargo.toml's), e.g. 0.11.0-nightly.20261213
+#   -FileVersion    the numeric a.b.c.d stamped into the installer's version
+#                   resource (default: Cargo.toml's version)
+#   -DriverPackage  stage this already built (e.g. Microsoft-signed) driver
+#                   package folder instead of building the driver
 param(
     [string] $GtkRoot = 'C:\gtk',
-    [switch] $SkipBuild
+    [switch] $SkipBuild,
+    [string] $Version,
+    [string] $FileVersion,
+    [string] $DriverPackage
 )
 $ErrorActionPreference = 'Stop'
 
 $root = Resolve-Path (Join-Path $PSScriptRoot '..\..')
 $out = Join-Path $PSScriptRoot 'build'
 $stage = Join-Path $out 'stage'
-$version = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+$cargoVersion = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+$version = if ($Version) { $Version } else { $cargoVersion }
+$fileVersion = if ($FileVersion) { $FileVersion } else { $cargoVersion }
+if ($fileVersion -notmatch '^\d+(\.\d+){0,3}$') { throw "-FileVersion must be numeric (a.b.c.d), got '$fileVersion'" }
 
 # ---- Tools -------------------------------------------------------------------
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -46,10 +59,10 @@ if (-not $SkipBuild) {
         Pop-Location
     }
     & (Join-Path $root 'vsthost\build.ps1')
-    & (Join-Path $root 'driver\build.ps1')
+    if (-not $DriverPackage) { & (Join-Path $root 'driver\build.ps1') }
 }
 $exe = Join-Path $root 'target\release\gleem-crossfade.exe'
-$driver = Join-Path $root 'driver\build\x64\Release\CrossfadeAudio'
+$driver = if ($DriverPackage) { Resolve-Path $DriverPackage } else { Join-Path $root 'driver\build\x64\Release\CrossfadeAudio' }
 
 # ---- Stage -------------------------------------------------------------------
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
@@ -97,9 +110,12 @@ Copy-Item (Join-Path $root 'data\icons\hicolor\scalable\apps\gg.gleem.Crossfade.
 # The driver package and its setup tool.
 $driverStage = New-Item -ItemType Directory -Force (Join-Path $stage 'driver')
 foreach ($file in 'CrossfadeAudio.sys', 'CrossfadeAudio.inf', 'crossfadeaudio.cat',
-                  'crossfade-driver-setup.exe', 'CrossfadeAudio.cer') {
+                  'crossfade-driver-setup.exe') {
     Copy-Item (Join-Path $driver $file) $driverStage
 }
+# Only test-signed builds come with (and need) the test certificate.
+$cer = Join-Path $driver 'CrossfadeAudio.cer'
+if (Test-Path $cer) { Copy-Item $cer $driverStage }
 
 Copy-Item (Join-Path $root 'LICENSE') (Join-Path $stage 'LICENSE.txt')
 # The VST3 SDK (MIT) is compiled into the plugin host.
@@ -117,6 +133,6 @@ $size = (Get-ChildItem $stage -Recurse -File | Measure-Object Length -Sum).Sum /
 Write-Host ("Staged {0} files, {1:N1} MB" -f (Get-ChildItem $stage -Recurse -File).Count, $size)
 
 # ---- Installer -------------------------------------------------------------------
-& $iscc /Qp "/DAppVersion=$version" "/DStage=$stage" "/O$out" (Join-Path $PSScriptRoot 'crossfade.iss')
+& $iscc /Qp "/DAppVersion=$version" "/DFileVersion=$fileVersion" "/DStage=$stage" "/O$out" (Join-Path $PSScriptRoot 'crossfade.iss')
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed' }
 Write-Host "Installer: $(Join-Path $out "GleemCrossfade-$version-setup.exe")"

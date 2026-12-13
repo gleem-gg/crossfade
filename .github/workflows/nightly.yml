@@ -1,0 +1,155 @@
+name: Windows nightly
+
+# Builds the Windows installer from main every night and publishes it as the
+# rolling `nightly` prerelease, replacing the previous one. Nights without
+# new commits are skipped; run it by hand (with `force`) to rebuild anyway.
+#
+# The driver is test-signed until it has gone through Microsoft's attestation
+# signing, so these builds only get their virtual devices on machines in
+# test-signing mode (driver/README.md). Once a signed driver package exists,
+# pass it to build-installer.ps1 with -DriverPackage instead of building it.
+#
+# The release is created with GITHUB_TOKEN, which does not trigger other
+# workflows, so release.yml (vendor tarball, Discord, AUR) never runs for it.
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if main has not changed since the last nightly
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-nightly
+  cancel-in-progress: false
+
+env:
+  # The GTK4 + libadwaita bundle the app is built against and ships with.
+  GVSBUILD_VERSION: 2026.6.0
+  GTK_ROOT: C:\gtk
+
+jobs:
+  nightly:
+    name: Build and publish
+    if: github.repository == 'gleem-gg/crossfade'
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check for new commits
+        id: changes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          last=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/nightly" -q .object.sha 2>/dev/null || true)
+          if [ "$FORCE" != "true" ] && [ "$last" = "$GITHUB_SHA" ]; then
+            echo "nightly is already at $GITHUB_SHA, skipping"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set the version
+        if: steps.changes.outputs.build == 'true'
+        id: version
+        shell: bash
+        run: |
+          base=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          date=$(date -u +%Y%m%d)
+          short=${GITHUB_SHA::7}
+          echo "version=$base-nightly.$date.$short" >> "$GITHUB_OUTPUT"
+          # The installer's version resource must be numeric.
+          echo "file_version=$base.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+
+      - name: Check the toolchain
+        if: steps.changes.outputs.build == 'true'
+        shell: pwsh
+        run: |
+          # The driver needs the WDK matching its WindowsTargetPlatformVersion.
+          $wdk = "${env:ProgramFiles(x86)}\Windows Kits\10\build\10.0.26100.0"
+          if (-not (Test-Path $wdk)) { throw "WDK 10.0.26100 not found on this runner image ($wdk)" }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+
+      - name: Install Rust
+        if: steps.changes.outputs.build == 'true'
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.changes.outputs.build == 'true'
+
+      - name: Cache GTK
+        if: steps.changes.outputs.build == 'true'
+        id: gtk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.GTK_ROOT }}
+          key: gvsbuild-gtk4-${{ env.GVSBUILD_VERSION }}
+
+      - name: Download GTK
+        if: steps.changes.outputs.build == 'true' && steps.gtk-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download $env:GVSBUILD_VERSION -R wingtk/gvsbuild `
+            -p "GTK4_Gvsbuild_${env:GVSBUILD_VERSION}_x64.zip" -O gtk.zip
+          if ($LASTEXITCODE -ne 0) { throw 'could not download the GTK bundle' }
+          Expand-Archive gtk.zip -DestinationPath $env:GTK_ROOT
+          Remove-Item gtk.zip
+
+      - name: Build the installer
+        if: steps.changes.outputs.build == 'true'
+        shell: pwsh
+        run: |
+          .\packaging\windows\build-installer.ps1 -GtkRoot $env:GTK_ROOT `
+            -Version '${{ steps.version.outputs.version }}' `
+            -FileVersion '${{ steps.version.outputs.file_version }}'
+
+      - name: Publish the nightly release
+        if: steps.changes.outputs.build == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DATE: ${{ steps.version.outputs.date }}
+          SHORT: ${{ steps.version.outputs.short }}
+        run: |
+          cd packaging/windows/build
+          installer="GleemCrossfade-$VERSION-setup.exe"
+          # The same installer under a fixed name, so one link always serves
+          # the newest build: releases/download/nightly/GleemCrossfade-nightly-setup.exe
+          fixed="GleemCrossfade-nightly-setup.exe"
+          cp "$installer" "$fixed"
+          sha256sum "$installer" "$fixed" > SHA256SUMS
+
+          previous=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-pre-releases \
+            --json tagName,isLatest -q '.[] | select(.isLatest) | .tagName')
+          cat > notes.md <<EOF
+          Automated Windows build of [\`$SHORT\`](https://github.com/$GITHUB_REPOSITORY/commit/$GITHUB_SHA) from \`main\`, $DATE. Not a release: expect bugs.
+
+          > [!WARNING]
+          > The Crossfade audio driver in this build is **test-signed**. Its virtual microphones and channel outputs only work on machines in Windows test-signing mode (Secure Boot off), which some anti-cheat software refuses to run with. Without it, the installer reports that the driver could not be set up. See [driver/README.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/driver/README.md#installing-a-development-build).
+
+          Always the newest nightly: https://github.com/$GITHUB_REPOSITORY/releases/download/nightly/$fixed
+
+          Changes since $previous: https://github.com/$GITHUB_REPOSITORY/compare/$previous...$GITHUB_SHA
+          EOF
+
+          gh release delete nightly -R "$GITHUB_REPOSITORY" --cleanup-tag -y 2>/dev/null || true
+          gh release create nightly -R "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Nightly $DATE ($SHORT)" --notes-file notes.md \
+            "$installer" "$fixed" SHA256SUMS
