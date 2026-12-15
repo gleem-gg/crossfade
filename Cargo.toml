@@ -20,6 +20,11 @@ libloading = "0.8"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+# Updates (src/update). native-tls is Schannel here: nothing to compile.
+minisign-verify = "0.3.2"
+semver = { version = "1", features = ["serde"] }
+sha2 = "0.11"
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
 windows-core = "0.62"
 windows = { version = "0.62.2", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
@@ -49,7 +54,21 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Gdi",
 ] }
 
+# The updater's core is tested everywhere; `minisign` makes throwaway keys.
+[dev-dependencies]
+minisign = "0.11"
+minisign-verify = "0.3.2"
+semver = { version = "1", features = ["serde"] }
+sha2 = "0.11"
+tempfile = "3"
+
 [build-dependencies]
 glib-build-tools = "0.22"
 # Embeds the Windows icon and version info (only used for Windows targets).
 embed-resource = "3.0.12"
+
+# The updater's tests sign with SLH-DSA, which takes millions of hashes.
+[profile.dev.package.minisign]
+opt-level = 3
+[profile.dev.package.minisign-verify]
+opt-level = 3

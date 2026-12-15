@@ -197,6 +197,12 @@ and have the same limitation. Effects on Windows are VST3 plugins, found in
 `%VST3_PATH%`; LV2 and VST2 plugins are Linux-only. The D-Bus API works on
 GLib's own session bus, which it starts automatically.
 
+Installed copies look for new versions, download them in the background and
+install them when you choose *Restart to Update* (in the window or the tray
+menu); *Updates…* in the main menu has the settings, including nightly builds.
+How releases are signed and published is in
+[packaging/windows/README.md](packaging/windows/README.md).
+
 Building the app needs Rust and the [gvsbuild](https://github.com/wingtk/gvsbuild)
 GTK4 bundle unpacked to `C:\gtk`:
 

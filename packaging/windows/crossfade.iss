@@ -49,8 +49,13 @@ SetupLogging=yes
 [Files]
 Source: "{#Stage}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+
 [Icons]
 Name: "{autoprograms}\Gleem Crossfade"; Filename: "{app}\bin\gleem-crossfade.exe"
+; Not during updates: one the user deleted stays deleted.
+Name: "{autodesktop}\Gleem Crossfade"; Filename: "{app}\bin\gleem-crossfade.exe"; Tasks: desktopicon; Check: not IsUpdate
 
 [Registry]
 ; The app's own "Start at Login" entry (per user); removed on uninstall.
@@ -105,7 +110,9 @@ var
   Script: String;
   ResultCode: Integer;
 begin
-  Script := ExpandConstant('{%TEMP}\gleem-crossfade-release-bus.ps1');
+  // {tmp}, not %TEMP%: setup may run as administrator, and must not run a
+  // script that other programs of the user could have replaced.
+  Script := ExpandConstant('{tmp}\gleem-crossfade-release-bus.ps1');
   SaveStringToFile(Script,
     'param([string]$Bin)' + #13#10 +
     '$bin = [IO.Path]::GetFullPath($Bin).TrimEnd("\") + "\"' + #13#10 +
@@ -154,10 +161,43 @@ begin
   ReleaseSessionBus(ExtractFileDir(Exe));
 end;
 
+// ---- Updates ----
+// The app runs its downloaded installer with /SILENT (or /VERYSILENT) and
+// /RELAUNCH=window or /RELAUNCH=hidden, and is started again in the very
+// end (DeinitializeSetup), the way it was running before. It stays open until PrepareToInstall
+// quits it: if the user declines the admin prompt, nothing happened. Kept in
+// step with the installer of Gleem Demilune.
+var
+  ClosedExe: String;
+
+function IsUpdate(): Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH}') <> '';
+end;
+
+function RelaunchParameters(): String;
+begin
+  if CompareText(ExpandConstant('{param:RELAUNCH}'), 'hidden') = 0 then
+    Result := '--hidden'
+  else
+    Result := '';
+end;
+
+// Runs last, after the files and the driver are in place, and also when the update failed
+// after it had closed the app: the app then tells the user which it was.
+procedure DeinitializeSetup();
+var
+  ResultCode: Integer;
+begin
+  if IsUpdate() and (ClosedExe <> '') and FileExists(ClosedExe) then
+    ExecAsOriginalUser(ClosedExe, RelaunchParameters(), '', SW_SHOWNORMAL, ewNoWait, ResultCode);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   // Upgrades: the running app holds its files and the driver open.
-  QuitRunningCrossfade(ExpandConstant('{app}\bin\gleem-crossfade.exe'));
+  ClosedExe := ExpandConstant('{app}\bin\gleem-crossfade.exe');
+  QuitRunningCrossfade(ClosedExe);
   Result := '';
 end;
 
