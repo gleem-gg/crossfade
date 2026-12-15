@@ -148,15 +148,17 @@ if (Test-Path $cer) { Copy-Item $cer $driverStage }
 
 Copy-Item (Join-Path $root 'LICENSE') (Join-Path $stage 'LICENSE.txt')
 # The VST3 SDK (MIT) is compiled into the plugin host.
-$notices = @(
-    'Gleem Crossfade includes the following third-party software.',
-    '',
-    '== VST 3 SDK (crossfade-vsthost.exe) ==',
-    'VST is a registered trademark of Steinberg Media Technologies GmbH.',
-    '',
-    (Get-Content -Raw -Encoding utf8 (Join-Path $root 'vsthost\vst3sdk\pluginterfaces\LICENSE.txt'))
-)
-Set-Content -Path (Join-Path $stage 'THIRD-PARTY-NOTICES.txt') -Value $notices -Encoding utf8
+$vst3 = (Get-Content -Raw -Encoding utf8 (Join-Path $root 'vsthost\vst3sdk\pluginterfaces\LICENSE.txt')) -replace "`r`n", "`n"
+Push-Location $root
+try {
+    & (Join-Path $PSScriptRoot 'notices.ps1') -Stage $stage -GtkRoot $GtkRoot -App 'Gleem Crossfade' -Package gleem-crossfade -Extra @(
+        'VST 3 SDK',
+        "Compiled into crossfade-vsthost.exe. https://github.com/steinbergmedia/vst3sdk`nVST is a registered trademark of Steinberg Media Technologies GmbH.",
+        $vst3.Trim()
+    )
+} finally {
+    Pop-Location
+}
 
 $size = (Get-ChildItem $stage -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
 Write-Host ("Staged {0} files, {1:N1} MB" -f (Get-ChildItem $stage -Recurse -File).Count, $size)
