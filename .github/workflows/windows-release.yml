@@ -1,0 +1,80 @@
+name: Windows release
+
+# Builds the Windows installer of a version tag and keeps it as a workflow
+# artifact. Publishes nothing: the installer is not signed, because both keys
+# stay on the computer packaging/windows/release.sh runs on. That script
+# waits for this run, signs and publishes. A run by hand only shows that the
+# build works.
+#
+# The driver in it is test-signed, as in nightly.yml.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # As in nightly.yml.
+  GVSBUILD_VERSION: 2026.6.0
+  GTK_ROOT: C:\gtk
+
+jobs:
+  build:
+    name: Build the installer
+    if: github.repository == 'gleem-gg/crossfade'
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check that the tag is the version
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          version="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          [ "$version" = "$GITHUB_REF_NAME" ] || { echo "::error::$GITHUB_REF_NAME, but Cargo.toml says $version"; exit 1; }
+
+      - name: Check the toolchain
+        shell: pwsh
+        run: |
+          # The driver needs the WDK matching its WindowsTargetPlatformVersion.
+          $wdk = "${env:ProgramFiles(x86)}\Windows Kits\10\build\10.0.26100.0"
+          if (-not (Test-Path $wdk)) { throw "WDK 10.0.26100 not found on this runner image ($wdk)" }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+
+      - name: Install Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Cache GTK
+        id: gtk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.GTK_ROOT }}
+          key: gvsbuild-gtk4-${{ env.GVSBUILD_VERSION }}
+
+      - name: Download GTK
+        if: steps.gtk-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download $env:GVSBUILD_VERSION -R wingtk/gvsbuild `
+            -p "GTK4_Gvsbuild_${env:GVSBUILD_VERSION}_x64.zip" -O gtk.zip
+          if ($LASTEXITCODE -ne 0) { throw 'could not download the GTK bundle' }
+          Expand-Archive gtk.zip -DestinationPath $env:GTK_ROOT
+          Remove-Item gtk.zip
+
+      - name: Build the installer
+        shell: pwsh
+        run: .\packaging\windows\build-installer.ps1 -GtkRoot $env:GTK_ROOT -Release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: packaging/windows/build/*-setup.exe
+          if-no-files-found: error

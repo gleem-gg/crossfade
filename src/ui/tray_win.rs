@@ -32,6 +32,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::audio::MixId;
 use crate::config::Config;
+use crate::update::Updates;
 
 use super::window::ControlAction;
 
@@ -43,6 +44,7 @@ const WM_TRAY: u32 = WM_APP + 1;
 const ID_MUTE: usize = 1;
 const ID_SHOW: usize = 2;
 const ID_QUIT: usize = 3;
+const ID_UPDATE: usize = 4;
 
 pub struct TrayDeps {
     pub config: Rc<RefCell<Config>>,
@@ -51,6 +53,8 @@ pub struct TrayDeps {
     pub present: Rc<dyn Fn()>,
     /// The `app.quit` path: save, unload the server state, exit.
     pub quit: Rc<dyn Fn()>,
+    /// The menu offers to install a waiting update.
+    pub updates: Rc<Updates>,
 }
 
 struct Tray {
@@ -255,6 +259,10 @@ impl Tray {
             let _ = AppendMenuW(menu, MF_STRING | checked, ID_MUTE, PCWSTR(label.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, ID_SHOW, w!("Show Crossfade"));
+            if let Some(version) = self.deps.updates.ready() {
+                let label = HSTRING::from(format!("Restart to Update to {version}"));
+                let _ = AppendMenuW(menu, MF_STRING, ID_UPDATE, PCWSTR(label.as_ptr()));
+            }
             let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit"));
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -284,6 +292,7 @@ impl Tray {
                 }
             }
             ID_SHOW => (self.deps.present)(),
+            ID_UPDATE => self.deps.updates.install(),
             ID_QUIT => (self.deps.quit)(),
             _ => {}
         }

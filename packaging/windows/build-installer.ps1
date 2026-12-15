@@ -11,17 +11,20 @@
 # driver and dumpbin), and Inno Setup 6.
 #
 #   -Version        the version shown to users and in the file name
-#                   (default: Cargo.toml's), e.g. 0.11.0-nightly.20261213
+#                   (default: Cargo.toml's), e.g. 0.11.1-nightly.20261213.42.gabc1234
 #   -FileVersion    the numeric a.b.c.d stamped into the installer's version
 #                   resource (default: Cargo.toml's version)
 #   -DriverPackage  stage this already built (e.g. Microsoft-signed) driver
 #                   package folder instead of building the driver
+#   -Release        for a signed release: insists on the real update key and
+#                   server (see README.md)
 param(
     [string] $GtkRoot = 'C:\gtk',
     [switch] $SkipBuild,
     [string] $Version,
     [string] $FileVersion,
-    [string] $DriverPackage
+    [string] $DriverPackage,
+    [switch] $Release
 )
 $ErrorActionPreference = 'Stop'
 
@@ -45,6 +48,28 @@ $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
 if (-not $dumpbin) { throw 'dumpbin.exe not found.' }
 if (-not $crt) { throw 'Visual C++ runtime redistributable folder not found.' }
 if (-not $iscc) { throw 'Inno Setup 6 (ISCC.exe) not found: winget install JRSoftware.InnoSetup' }
+
+# ---- Updates -----------------------------------------------------------------
+# What the updater needs to know (src/update), built into the app: its
+# version, which is not Cargo.toml's for a nightly, and the keys it trusts.
+# Already set variables win, to test updates (README.md), but not in a release.
+if ($Release -and ($env:GLEEM_UPDATE_KEY -or $env:GLEEM_UPDATE_URL)) {
+    throw 'GLEEM_UPDATE_KEY and GLEEM_UPDATE_URL are for tests, not for a release'
+}
+$env:GLEEM_BUILD_VERSION = $version
+foreach ($key in @(@('GLEEM_UPDATE_KEY', 'minisign2.pub'), @('GLEEM_NIGHTLY_KEY', 'minisign2-nightly.pub'))) {
+    $name, $file = $key
+    $pub = Join-Path $root "packaging\$file"
+    if (-not [Environment]::GetEnvironmentVariable($name) -and (Test-Path $pub)) {
+        # The second line; the first is a comment.
+        [Environment]::SetEnvironmentVariable($name, (Get-Content $pub | Where-Object { $_ } | Select-Object -Last 1).Trim())
+    }
+}
+if (-not $env:GLEEM_UPDATE_KEY) {
+    $message = 'packaging\minisign2.pub is missing: this build will never update itself'
+    if ($Release) { throw $message }
+    Write-Warning $message
+}
 
 # ---- Build -------------------------------------------------------------------
 if (-not $SkipBuild) {

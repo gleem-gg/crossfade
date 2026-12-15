@@ -11,6 +11,8 @@ mod midi;
 mod platform;
 mod rack;
 mod ui;
+#[cfg(any(windows, test))]
+mod update;
 mod vst;
 #[cfg(target_os = "linux")]
 mod wave;

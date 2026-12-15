@@ -269,6 +269,8 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
     if cfg!(target_os = "linux") {
         menu_general.append(Some("Preferences"), Some("win.preferences"));
     }
+    #[cfg(windows)]
+    menu_general.append(Some("Updates…"), Some("win.updates"));
     menu_general.append(Some("About"), Some("win.about"));
     menu_general.append(Some("Quit"), Some("app.quit"));
     menu.append_section(None, &menu_general);
@@ -294,6 +296,10 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&toasts));
+    #[cfg(windows)]
+    let updates = crate::update::start(&toasts);
+    #[cfg(windows)]
+    toolbar.add_top_bar(updates.banner());
 
     // Advanced view's mixes: a sidebar with its own header bar. Shown with
     // the faders; in Matrix mode it hides behind a toggle (`apply_view`).
@@ -403,6 +409,8 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
     });
 
     wire_actions(&app, &window);
+    #[cfg(windows)]
+    wire_updates(&updates, &window);
     wire_outputs(&app);
     wire_mix_views(&app);
     wire_audio_events(&app);
@@ -444,6 +452,8 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
                 perform: perform_action,
                 present,
                 quit,
+                #[cfg(windows)]
+                updates,
             },
         );
     }
@@ -2424,7 +2434,7 @@ fn wire_actions(app: &Rc<App>, window: &adw::ApplicationWindow) {
                 .copyright(glib::markup_escape_text(
                     "© 2026 Anikeen UG (haftungsbeschränkt) & Co. KG",
                 ))
-                .version(env!("CARGO_PKG_VERSION"))
+                .version(version())
                 .comments(
                     "Multi-mix virtual audio mixer. \
                      Route hardware inputs and applications into independent \
@@ -2436,6 +2446,21 @@ fn wire_actions(app: &Rc<App>, window: &adw::ApplicationWindow) {
         }
     });
     window.add_action(&about);
+}
+
+/// win.updates: the dialog. The banner and the tray menu install.
+#[cfg(windows)]
+fn wire_updates(updates: &Rc<crate::update::Updates>, window: &adw::ApplicationWindow) {
+    let action = gio::SimpleAction::new("updates", None);
+    let parent = window.downgrade();
+    // The action keeps the updates running, as long as the window lives.
+    let updates = updates.clone();
+    action.connect_activate(move |_, _| {
+        if let Some(window) = parent.upgrade() {
+            updates.open(&window);
+        }
+    });
+    window.add_action(&action);
 }
 
 /// Closing the window only hides it: the virtual devices and all routing
@@ -2509,4 +2534,12 @@ fn wire_quit(app: &Rc<App>, application: &adw::Application, window: &adw::Applic
         });
     });
     outer_application.add_action(&quit);
+}
+
+/// The version About shows; a Windows nightly's is not Cargo.toml's.
+fn version() -> String {
+    #[cfg(windows)]
+    return crate::update::current().to_string();
+    #[cfg(not(windows))]
+    env!("CARGO_PKG_VERSION").to_string()
 }

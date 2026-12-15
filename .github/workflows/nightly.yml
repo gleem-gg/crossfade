@@ -4,6 +4,15 @@ name: Windows nightly
 # rolling `nightly` prerelease, replacing the previous one. Nights without
 # new commits are skipped; run it by hand (with `force`) to rebuild anyway.
 #
+# Also publishes it to https://get.gleem.gg/crossfade/nightly/, where the app
+# finds it if its user turned on nightly builds. Signed with the nightly key
+# (packaging/minisign2-nightly.pub), never the release key, so nothing that
+# happens here can reach users who only take releases. Not code-signed: that
+# key is on a card (packaging/windows/release.sh).
+#
+# Secrets: MINISIGN2_NIGHTLY_KEY (made with `rsign generate --unencrypted`),
+# BUNNY_STORAGE_PASSWORD. Without the key only the prerelease is published.
+#
 # The driver is test-signed until it has gone through Microsoft's attestation
 # signing, so these builds only get their virtual devices on machines in
 # test-signing mode (driver/README.md). Once a signed driver package exists,
@@ -62,9 +71,15 @@ jobs:
         shell: bash
         run: |
           base=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          # The next patch: 0.11.1-nightly… is newer than 0.11.0, which it is
+          # built on, and older than 0.11.1. 0.11.0-nightly… would be older
+          # than 0.11.0, and the updater would take it back to that.
+          base="${base%.*}.$((${base##*.} + 1))"
           date=$(date -u +%Y%m%d)
           short=${GITHUB_SHA::7}
-          echo "version=$base-nightly.$date.$short" >> "$GITHUB_OUTPUT"
+          # The run number orders two of one day. `g` before the commit: an
+          # all-digit one with a leading zero is not valid semver.
+          echo "version=$base-nightly.$date.$GITHUB_RUN_NUMBER.g$short" >> "$GITHUB_OUTPUT"
           # The installer's version resource must be numeric.
           echo "file_version=$base.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
           echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
@@ -153,3 +168,26 @@ jobs:
             --target "$GITHUB_SHA" --prerelease --latest=false \
             --title "Nightly $DATE ($SHORT)" --notes-file notes.md \
             "$installer" "$fixed" SHA256SUMS
+
+      - name: Publish the nightly update
+        if: steps.changes.outputs.build == 'true'
+        shell: bash
+        env:
+          MINISIGN2_NIGHTLY_KEY: ${{ secrets.MINISIGN2_NIGHTLY_KEY }}
+          BUNNY_STORAGE_PASSWORD: ${{ secrets.BUNNY_STORAGE_PASSWORD }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ -z "$MINISIGN2_NIGHTLY_KEY" ] || [ ! -f packaging/minisign2-nightly.pub ]; then
+            echo "::notice::no nightly key, so nobody is updated to this build"
+            exit 0
+          fi
+          command -v rsign >/dev/null || cargo install rsign2 --version 0.7.0 --locked
+          dist=$(mktemp -d); key=$(mktemp)
+          trap 'rm -rf "$dist" "$key"' EXIT
+          cp "packaging/windows/build/GleemCrossfade-$VERSION-setup.exe" "$dist/"
+          (cd "$dist" && sha256sum --text -- * > SHA256SUMS)
+          printf '%s\n' "$MINISIGN2_NIGHTLY_KEY" > "$key"
+          # The app insists on exactly this comment.
+          rsign sign -W -s "$key" -t "crossfade/nightly v$VERSION" -x "$dist/SHA256SUMS.minisig2" "$dist/SHA256SUMS"
+          rsign verify -q -p packaging/minisign2-nightly.pub -x "$dist/SHA256SUMS.minisig2" "$dist/SHA256SUMS"
+          KEEP=14 packaging/publish.sh crossfade/nightly "v$VERSION" "$dist"
