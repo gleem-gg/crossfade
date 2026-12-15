@@ -15,8 +15,8 @@
 //! of theirs on every computer with the app, and a key that is built into
 //! installed apps cannot be replaced in a hurry.
 //!
-//! This file is the same in Gleem Crossfade and Demilune; keep
-//! them identical. What differs between the apps is in `mod.rs`.
+//! This file is the same in Gleem Crossfade, Demilune and Desktop; keep them
+//! identical. What differs between the apps is in `mod.rs`.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -35,8 +35,10 @@ pub struct Product {
     pub base_url: &'static str,
     /// Its folder there, and the name in the signature's trusted comment.
     pub path: &'static str,
-    /// The installer is `<installer>-<version>-setup.exe`.
+    /// The installer is `<installer>-<version><suffix>`.
     pub installer: &'static str,
+    /// `-setup.exe`, or `.msi`.
+    pub suffix: &'static str,
     /// The key releases are signed with (packaging/minisign2.pub).
     pub release_key: &'static str,
     /// The key CI signs nightlies with; without one there is no nightly
@@ -67,7 +69,7 @@ impl Product {
     }
 
     fn installer_name(&self, version: &Version) -> String {
-        format!("{}-{version}-setup.exe", self.installer)
+        format!("{}-{version}{}", self.installer, self.suffix)
     }
 }
 
@@ -108,7 +110,7 @@ pub trait Fetch {
 
 /// A checksum file is a handful of lines, a signature four.
 const MAX_TEXT: u64 = 64 * 1024;
-/// Our installers are about 20 MB.
+/// Our installers are 20 to 100 MB.
 const MAX_INSTALLER: u64 = 512 * 1024 * 1024;
 
 const SUMS: &str = "SHA256SUMS";

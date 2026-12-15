@@ -146,10 +146,6 @@ sign() {
     rsign sign -s "$UPDATE_KEY" -t "$2" -x "$1.minisig2" "$1" >/dev/null
     rsign verify -q -p "$pub" -x "$1.minisig2" "$1" || die "$1: not signed with the key in $pub"
 }
-# An app with a format of its own (Desktop) adds its files here.
-if declare -F extra_files >/dev/null; then
-    extra_files "$dist" "$version"
-fi
 (cd "$dist" && sha256sum -- * >"$work/SHA256SUMS" && mv "$work/SHA256SUMS" .)
 # The apps insist on exactly this comment.
 sign "$dist/SHA256SUMS" "$PRODUCT $tag"

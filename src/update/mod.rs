@@ -46,6 +46,7 @@ mod app {
         },
         path: "crossfade",
         installer: "GleemCrossfade",
+        suffix: "-setup.exe",
         // build-installer.ps1 passes in packaging/minisign2.pub and
         // minisign2-nightly.pub. Without a key nothing is trusted, so a
         // build without one never updates.

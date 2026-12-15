@@ -1,7 +1,7 @@
 //! Looks for updates and downloads them, on a thread of its own: a minute
 //! after the start, then every few hours, or when asked.
 //!
-//! The same file in Gleem Crossfade and Demilune; keep them
+//! The same file in Gleem Crossfade, Demilune and Desktop; keep them
 //! identical.
 
 use std::io::{self, Write};

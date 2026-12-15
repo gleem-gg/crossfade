@@ -29,6 +29,7 @@ fn keys() -> &'static Keys {
             base_url: "https://get.example",
             path: "app",
             installer: "App",
+            suffix: "-setup.exe",
             release_key: leak(&release),
             nightly_key: Some(leak(&nightly)),
         };
