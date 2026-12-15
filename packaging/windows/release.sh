@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 #
-# Signs and publishes a Windows release. Run on the computer with the
-# code-signing card, after pushing the signed tag and creating its GitHub
-# release:
+# Signs and publishes a Windows release. Run on the computer with the update
+# key and the code-signing card, after pushing the signed tag and creating its
+# GitHub release:
 #
 #   packaging/windows/release.sh v1.2.3
 #
 # 1. waits for the tag's "Windows release" run and downloads its installers,
 #    which are not signed yet;
 # 2. signs them with the key on the card (Authenticode, timestamped, so they
-#    stay valid after the certificate expired);
+#    stay valid after the certificate expired). Not with CODE_SIGNING=no in
+#    release.conf: then there is no card, and Windows warns about an unknown
+#    publisher when the installer is opened;
 # 3. signs their checksums with the update key. This, not the certificate, is
 #    what the installed apps check, so the certificate can be replaced by any
 #    other at any time;
@@ -20,8 +22,8 @@
 # The same script in Gleem Crossfade, Demilune and Desktop; keep them
 # identical. release.conf has what differs.
 #
-# Needs git, gh, jq, curl, openssl, pkcs11-tool (opensc), osslsigncode and
-# rsign (cargo install rsign2).
+# Needs git, gh, jq, curl and rsign (cargo install rsign2); for code signing
+# also openssl, pkcs11-tool (opensc) and osslsigncode.
 #
 #   DRY_RUN=1       sign and check everything, upload nothing; the files end
 #                   up in packaging/windows/build/release
@@ -55,6 +57,7 @@ root="$(cd "$here/../.." && pwd)"
 cd "$root"
 # shellcheck source=/dev/null
 . "$here/release.conf"
+case "${CODE_SIGNING:-}" in yes|no) ;; *) die "CODE_SIGNING in release.conf has to be yes or no" ;; esac
 
 tag="${1:-}"
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "usage: $0 v1.2.3"
@@ -62,19 +65,23 @@ version="${tag#v}"
 pub="$root/packaging/minisign2.pub"
 
 # ---- Before anything takes long ------------------------------------------------
-for tool in git gh jq curl openssl pkcs11-tool osslsigncode rsign sha256sum; do
+tools=(git gh jq curl rsign sha256sum)
+[ "$CODE_SIGNING" = no ] || tools+=(openssl pkcs11-tool osslsigncode)
+for tool in "${tools[@]}"; do
     command -v "$tool" >/dev/null || die "$tool is not installed"
 done
 [ -r "$pub" ] || die "$pub is missing; see packaging/windows/README.md"
 [ -r "$UPDATE_KEY" ] || die "the update key $UPDATE_KEY is missing"
-[ -r "$CARD_MODULE" ] || die "the card's PKCS#11 library is missing (CARD_MODULE)"
-[[ "$INTERMEDIATE" == /* ]] || INTERMEDIATE="$here/$INTERMEDIATE"
-[ -r "$INTERMEDIATE" ] || die "$INTERMEDIATE is missing"
-CA_BUNDLE="${CA_BUNDLE:-}"
-for f in /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/certs/ca-certificates.crt; do
-    [ -z "$CA_BUNDLE" ] && [ -r "$f" ] && CA_BUNDLE="$f"
-done
-[ -r "$CA_BUNDLE" ] || die "set CA_BUNDLE to the system's root certificates"
+if [ "$CODE_SIGNING" = yes ]; then
+    [ -r "$CARD_MODULE" ] || die "the card's PKCS#11 library is missing (CARD_MODULE)"
+    [[ "$INTERMEDIATE" == /* ]] || INTERMEDIATE="$here/$INTERMEDIATE"
+    [ -r "$INTERMEDIATE" ] || die "$INTERMEDIATE is missing"
+    CA_BUNDLE="${CA_BUNDLE:-}"
+    for f in /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/certs/ca-certificates.crt; do
+        [ -z "$CA_BUNDLE" ] && [ -r "$f" ] && CA_BUNDLE="$f"
+    done
+    [ -r "$CA_BUNDLE" ] || die "set CA_BUNDLE to the system's root certificates"
+fi
 
 git fetch -q origin "refs/tags/$tag:refs/tags/$tag" || die "no tag $tag on GitHub, or another one here"
 git verify-tag "$tag" 2>/dev/null || die "$tag is not a signed tag that verifies"
@@ -95,16 +102,20 @@ fi
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-pkcs11-tool --module "$CARD_MODULE" --token-label "$CARD_TOKEN" --read-object \
-    --type cert --id "$CARD_KEY_ID" -o "$work/cert.der" >/dev/null 2>&1 ||
-    die "no certificate on the card; is it in the reader?"
-certificate="$(openssl x509 -inform DER -in "$work/cert.der" -noout -subject -enddate -nameopt multiline,utf8,-esc_msb)"
-say "Code-signing certificate"
-sed -n 's/^ *commonName *= */    /p; s/^notAfter=/    valid until /p' <<<"$certificate"
-openssl x509 -inform DER -in "$work/cert.der" -noout -checkend 0 >/dev/null ||
-    die "the certificate has expired"
-openssl x509 -inform DER -in "$work/cert.der" -noout -checkend $((60 * 24 * 3600)) >/dev/null ||
-    printf '\033[1;33m    It expires in less than 60 days: order the next one.\033[0m\n'
+if [ "$CODE_SIGNING" = yes ]; then
+    pkcs11-tool --module "$CARD_MODULE" --token-label "$CARD_TOKEN" --read-object \
+        --type cert --id "$CARD_KEY_ID" -o "$work/cert.der" >/dev/null 2>&1 ||
+        die "no certificate on the card; is it in the reader?"
+    certificate="$(openssl x509 -inform DER -in "$work/cert.der" -noout -subject -enddate -nameopt multiline,utf8,-esc_msb)"
+    say "Code-signing certificate"
+    sed -n 's/^ *commonName *= */    /p; s/^notAfter=/    valid until /p' <<<"$certificate"
+    openssl x509 -inform DER -in "$work/cert.der" -noout -checkend 0 >/dev/null ||
+        die "the certificate has expired"
+    openssl x509 -inform DER -in "$work/cert.der" -noout -checkend $((60 * 24 * 3600)) >/dev/null ||
+        printf '\033[1;33m    It expires in less than 60 days: order the next one.\033[0m\n'
+else
+    printf '\033[1;33m==> Not code-signed (CODE_SIGNING=no in release.conf): Windows will warn about an unknown publisher.\033[0m\n'
+fi
 
 # ---- The unsigned installers ---------------------------------------------------
 say "Waiting for the build of $tag ($commit)"
@@ -126,6 +137,10 @@ mkdir "$dist"
 for name in "${INSTALLERS[@]}"; do
     name="${name//@VERSION@/$version}"
     [ -f "$work/unsigned/$name" ] || die "the build has no $name"
+    if [ "$CODE_SIGNING" = no ]; then
+        cp "$work/unsigned/$name" "$dist/$name"
+        continue
+    fi
     say "Signing $name (the card asks for its PIN)"
     osslsigncode sign \
         -pkcs11module "$CARD_MODULE" \
@@ -166,7 +181,9 @@ if [ -z "${BUNNY_STORAGE_PASSWORD:-}" ]; then
         https://api.bunny.net/storagezone/1939332 | jq -r .Password)"
 fi
 export BUNNY_STORAGE_PASSWORD
-read -r -p "Publish $NAME $version to every user? [y/N] " answer
+unsigned=""
+[ "$CODE_SIGNING" = yes ] || unsigned=", not code-signed,"
+read -r -p "Publish $NAME $version$unsigned to every user? [y/N] " answer
 [[ "$answer" == [yY]* ]] || die "nothing uploaded"
 "$root/packaging/publish.sh" "$PRODUCT" "$tag" "$dist"
 

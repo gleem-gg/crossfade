@@ -4,7 +4,7 @@
 |---|---|
 | `build-installer.ps1` | Builds the app and its installer, on Windows |
 | `crossfade.iss` | The installer (Inno Setup) |
-| `release.sh` | Signs and publishes a release, on the computer with the signing card |
+| `release.sh` | Signs and publishes a release, on the computer with the update key |
 | `release.conf` | What `release.sh` needs to know about this app |
 | `../publish.sh` | Uploads to get.gleem.gg |
 
@@ -61,6 +61,10 @@ Microsoft has signed it (driver/README.md). Once it has, build with
 
 A published version is never replaced. If something is wrong with it, release
 the next one.
+
+**Code signing** is on (`CODE_SIGNING` in `release.conf`). With `no`, releases need
+no card, and Windows warns about an unknown publisher when the installer is
+opened. It can change with any release.
 
 **A new certificate or card:** change the block at the top of `release.sh` and
 the intermediate certificate next to it, in all apps that have this script.
