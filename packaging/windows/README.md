@@ -3,6 +3,7 @@
 | File | What it does |
 |---|---|
 | `build-installer.ps1` | Builds the app and its installer, on Windows |
+| `notices.ps1` | Adds the licenses of the libraries and crates in the installer; `licenses\` has those the GTK bundle lacks |
 | `crossfade.iss` | The installer (Inno Setup) |
 | `release.sh` | Signs and publishes a release, on the computer with the update key |
 | `release.conf` | What `release.sh` needs to know about this app |

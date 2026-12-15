@@ -163,11 +163,16 @@ jobs:
           Changes since $previous: https://github.com/$GITHUB_REPOSITORY/compare/$previous...$GITHUB_SHA
           EOF
 
-          gh release delete nightly -R "$GITHUB_REPOSITORY" --cleanup-tag -y 2>/dev/null || true
-          gh release create nightly -R "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --prerelease --latest=false \
-            --title "Nightly $DATE ($SHORT)" --notes-file notes.md \
-            "$installer" "$fixed" SHA256SUMS
+          # GitHub sometimes still has the deleted release for a moment.
+          for try in 1 2 3 4; do
+            gh release delete nightly -R "$GITHUB_REPOSITORY" --cleanup-tag -y 2>/dev/null || true
+            if gh release create nightly -R "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "Nightly $DATE ($SHORT)" --notes-file notes.md \
+              "$installer" "$fixed" SHA256SUMS; then break; fi
+            [ "$try" -lt 4 ] || exit 1
+            sleep $((try * 10))
+          done
 
       - name: Publish the nightly update
         if: steps.changes.outputs.build == 'true'
