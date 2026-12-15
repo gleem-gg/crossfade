@@ -23,6 +23,39 @@ pub use self::ui::Updates;
 #[cfg(windows)]
 pub use app::*;
 
+#[cfg(any(windows, test))]
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// The app's folder in `%LOCALAPPDATA%`, and the one updates had before.
+#[cfg(any(windows, test))]
+const DIR: &str = "gleem-crossfade";
+#[cfg(any(windows, test))]
+const OLD_DIR: &str = "Gleem Crossfade";
+
+/// Where updates are kept: in the folder the app has anyway. Nightly builds
+/// of 0.11.1 had a second one for them, named like the app; it moves
+/// over with the settings in it. While that does not work (setup may still run
+/// from there), or the app's folder is not there yet (creating it would stop
+/// the configuration's own migration), the old one stays in use.
+#[cfg(any(windows, test))]
+fn folder(data: &Path) -> PathBuf {
+    let new = data.join(DIR).join("updates");
+    let old = data.join(OLD_DIR);
+    let old_updates = old.join("updates");
+    if !old_updates.is_dir() || new.exists() {
+        return new;
+    }
+    if !data.join(DIR).is_dir() || fs::rename(&old_updates, &new).is_err() {
+        return old_updates;
+    }
+    // Only if it is empty now.
+    let _ = fs::remove_dir(&old);
+    new
+}
+
 /// What only the running app needs.
 #[cfg(windows)]
 mod app {
@@ -81,9 +114,8 @@ mod app {
 
     /// Starts looking for updates. Put [`Updates::banner`] into the window.
     pub fn start(toasts: &adw::ToastOverlay) -> Rc<Updates> {
-        // %LOCALAPPDATA%, next to the configuration's folder, not in it.
-        let dir = glib::user_data_dir().join(APP_NAME).join("updates");
-        let store = Arc::new(Store::new(dir));
+        // %LOCALAPPDATA%
+        let store = Arc::new(Store::new(super::folder(&glib::user_data_dir())));
         let current = current();
         let outcome = store.settle(&current);
         // Setup always asks for an administrator, so it only runs on a click.

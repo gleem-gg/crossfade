@@ -508,3 +508,32 @@ fn the_keys_in_the_repository_are_usable() {
         }
     }
 }
+
+#[test]
+fn the_old_folder_moves_into_the_apps() {
+    let data = tempfile::tempdir().unwrap();
+    let (new, old) = (
+        data.path().join(super::DIR),
+        data.path().join(super::OLD_DIR),
+    );
+
+    // A new user.
+    assert_eq!(super::folder(data.path()), new.join("updates"));
+    assert!(!new.exists());
+
+    // The app's folder has to come first.
+    std::fs::create_dir_all(old.join("updates")).unwrap();
+    std::fs::write(old.join("updates/state.json"), "{}").unwrap();
+    assert_eq!(super::folder(data.path()), old.join("updates"));
+    assert!(!new.exists());
+
+    std::fs::create_dir(&new).unwrap();
+    assert_eq!(super::folder(data.path()), new.join("updates"));
+    assert!(new.join("updates/state.json").exists());
+    assert!(!old.exists());
+
+    // Moved once; what is there now wins.
+    std::fs::create_dir_all(old.join("updates")).unwrap();
+    assert_eq!(super::folder(data.path()), new.join("updates"));
+    assert!(new.join("updates/state.json").exists());
+}
