@@ -8,21 +8,14 @@ sdk-extensions:
 command: gleem-crossfade
 
 finish-args:
-  # Display & IPC
   - --socket=wayland
   - --socket=fallback-x11
   - --share=ipc
-  # Audio
   - --socket=pulseaudio
   - --filesystem=xdg-run/pipewire-0
-  # D-Bus
-  - --own-name=gg.gleem.Crossfade
-  # Tray icon (StatusNotifierItem)
   - --talk-name=org.kde.StatusNotifierWatcher
   - --own-name=org.kde.StatusNotifierItem-2-1
-  # Hardware access (ALSA / MIDI / Stream Deck controllers)
   - --device=all
-  # Plugin discovery
   - --filesystem=~/.lv2:ro
   - --filesystem=~/.vst3:ro
   - --filesystem=xdg-data/lv2:ro
@@ -40,13 +33,10 @@ modules:
     build-commands:
       - make PREFIX=/app
       - make install PREFIX=/app
-      - install -Dm644 gg.gleem.Crossfade.metainfo.xml /app/share/metainfo/gg.gleem.Crossfade.metainfo.xml
+      - install -Dm644 packaging/flatpak/gg.gleem.Crossfade.metainfo.xml /app/share/metainfo/gg.gleem.Crossfade.metainfo.xml
     sources:
-      # Build the local source tree
-      - type: dir
-        path: ../..
-      # Offline crates extracted by flatpak-cargo-generator
+      - type: git
+        url: https://github.com/gleem-gg/crossfade.git
+        tag: v0.11.0
+        commit: 62d0c8bc614b47af986d5c4b24dd85f2aed3b834
       - cargo-sources.json
-      # AppStream metadata
-      - type: file
-        path: gg.gleem.Crossfade.metainfo.xml
