@@ -1,5 +1,5 @@
 Name:           gleem-crossfade
-Version:        0.11.0
+Version:        0.12.0
 Release:        1%{?dist}
 Summary:        Multi-mix virtual audio mixer for PipeWire
 License:        Apache-2.0
@@ -77,6 +77,12 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/gg.gleem.Crossfade.de
 %{_datadir}/icons/hicolor/scalable/apps/gg.gleem.Crossfade.svg
 
 %changelog
+* Thu Dec 17 2026 René Preuß <hello@ghostzero.de> - 0.12.0-1
+- New app icon
+- make uninstall refreshes the icon cache
+- Windows preview: automatic updates, and an installer that no longer stops
+  a session bus other apps still use
+
 * Sat Dec 12 2026 René Preuß <hello@ghostzero.de> - 0.11.0-1
 - Any number of mixes (up to eight), each a virtual microphone or a
   hardware output, with a Simple and an Advanced (focus and matrix) view
