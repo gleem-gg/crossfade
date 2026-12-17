@@ -35,3 +35,4 @@ uninstall:
 	rm -f $(APPDIR)/$(APP_ID).desktop
 	rm -f $(ICONDIR)/$(APP_ID).svg
 	-update-desktop-database -q $(APPDIR) 2>/dev/null
+	-gtk4-update-icon-cache -f -t $(DESTDIR)$(PREFIX)/share/icons/hicolor 2>/dev/null
