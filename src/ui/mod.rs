@@ -11,7 +11,6 @@ pub mod midi;
 pub mod mix_dialog;
 pub mod mix_list;
 pub mod outputs;
-#[cfg(target_os = "linux")]
 pub mod preferences;
 pub mod setup;
 pub mod sidebar;

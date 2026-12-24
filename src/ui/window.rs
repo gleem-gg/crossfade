@@ -24,7 +24,6 @@ use super::midi as midi_ui;
 use super::mix_dialog::{self, MixDialogDeps, MixRequest};
 use super::mix_list::{self, MixHeader, MixList};
 use super::outputs::{OutputsPanel, SinkItems};
-#[cfg(target_os = "linux")]
 use super::preferences;
 use super::setup;
 use super::sidebar::Sidebar;
@@ -258,31 +257,27 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
     }));
     let header = adw::HeaderBar::builder().title_widget(&view_toggle).build();
 
+    // Main menu: the mixer, connected hardware, then the app itself.
     let menu = gio::Menu::new();
-    let menu_settings = gio::Menu::new();
-    menu_settings.append(Some("Audio Setup…"), Some("win.setup"));
-    menu_settings.append(Some("Wave XLR…"), Some("win.wave-xlr"));
+    let menu_mixer = gio::Menu::new();
+    menu_mixer.append(Some("Add Mix…"), Some("win.add-mix"));
+    menu_mixer.append(Some("Audio Setup…"), Some("win.setup"));
+    menu.append_section(None, &menu_mixer);
+
+    let menu_devices = gio::Menu::new();
+    menu_devices.append(Some("Wave XLR…"), Some("win.wave-xlr"));
     #[cfg(target_os = "linux")]
-    menu_settings.append(Some("Blue Yeti…"), Some("win.blue-yeti"));
-    menu_settings.append(Some("MIDI Controllers…"), Some("win.midi"));
-    menu_settings.append(Some("Add Mix…"), Some("win.add-mix"));
-    #[cfg(target_os = "linux")]
-    menu_settings.append(
-        Some("Restart Stuck Wave Automatically"),
-        Some("win.wave-auto-restart"),
-    );
-    menu_settings.append(Some("Start at Login"), Some("win.autostart"));
-    menu.append_section(None, &menu_settings);
-    let menu_general = gio::Menu::new();
-    // Latency settings only exist for the PipeWire backend.
-    if cfg!(target_os = "linux") {
-        menu_general.append(Some("Preferences"), Some("win.preferences"));
-    }
+    menu_devices.append(Some("Blue Yeti…"), Some("win.blue-yeti"));
+    menu_devices.append(Some("MIDI Controllers…"), Some("win.midi"));
+    menu.append_section(None, &menu_devices);
+
+    let menu_app = gio::Menu::new();
+    menu_app.append(Some("Preferences"), Some("win.preferences"));
     #[cfg(windows)]
-    menu_general.append(Some("Updates…"), Some("win.updates"));
-    menu_general.append(Some("About"), Some("win.about"));
-    menu_general.append(Some("Quit"), Some("app.quit"));
-    menu.append_section(None, &menu_general);
+    menu_app.append(Some("Updates…"), Some("win.updates"));
+    menu_app.append(Some("About"), Some("win.about"));
+    menu_app.append(Some("Quit"), Some("app.quit"));
+    menu.append_section(None, &menu_app);
     let menu_button = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
         .menu_model(&menu)
@@ -2069,7 +2064,6 @@ fn open_channel_settings(app: &Rc<App>, id: u64) {
     );
 }
 
-#[cfg(target_os = "linux")]
 fn open_preferences(app: &Rc<App>) {
     let Some(window) = app.window.upgrade() else {
         return;
@@ -2351,23 +2345,6 @@ fn start_wave_watchdog(app: &Rc<App>) {
 // ---- Window actions -------------------------------------------------------------
 
 fn wire_actions(app: &Rc<App>, window: &adw::ApplicationWindow) {
-    let autostart = gio::SimpleAction::new_stateful(
-        "autostart",
-        None,
-        &crate::platform::autostart_enabled().to_variant(),
-    );
-    autostart.connect_activate(|action, _| {
-        let enable = !action
-            .state()
-            .and_then(|s| s.get::<bool>())
-            .unwrap_or(false);
-        match crate::platform::set_autostart(enable) {
-            Ok(()) => action.set_state(&enable.to_variant()),
-            Err(e) => eprintln!("gleem-crossfade: could not update autostart entry: {e}"),
-        }
-    });
-    window.add_action(&autostart);
-
     let add = gio::SimpleAction::new("add-channel", Some(glib::VariantTy::STRING));
     {
         let app = app.clone();
@@ -2447,33 +2424,12 @@ fn wire_actions(app: &Rc<App>, window: &adw::ApplicationWindow) {
     }
     window.add_action(&channel_settings);
 
-    #[cfg(target_os = "linux")]
+    let preferences = gio::SimpleAction::new("preferences", None);
     {
-        let wave_restart = gio::SimpleAction::new_stateful(
-            "wave-auto-restart",
-            None,
-            &app.config.borrow().wave_auto_restart.to_variant(),
-        );
-        let app = app.clone();
-        wave_restart.connect_activate(move |action, _| {
-            let enable = !action
-                .state()
-                .and_then(|s| s.get::<bool>())
-                .unwrap_or(false);
-            action.set_state(&enable.to_variant());
-            app.config.borrow_mut().wave_auto_restart = enable;
-            schedule_save(&app);
-        });
-        window.add_action(&wave_restart);
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let preferences = gio::SimpleAction::new("preferences", None);
         let app = app.clone();
         preferences.connect_activate(move |_, _| open_preferences(&app));
-        window.add_action(&preferences);
     }
+    window.add_action(&preferences);
 
     let midi_action = gio::SimpleAction::new("midi", None);
     {

@@ -100,7 +100,7 @@ every channel's level in every mix at once.
 - **Elgato Wave care**: Wave devices are wired capture-first, which keeps
   their firmware from wedging on hotplug, and a Wave that stalls anyway
   (silent microphone, frozen clock) is detected and restarted without
-  replugging — automatically, or after asking, as set in the main menu.
+  replugging — automatically, or after asking, as set in *Preferences*.
 - **Blue Yeti controls** (Linux; *Blue Yeti…* in the main menu): gain,
   hardware mute, headphone volume and the sidetone — hearing yourself in the
   mic's headphone jack — which is applied again whenever the mic is
@@ -109,7 +109,7 @@ every channel's level in every mix at once.
   `0fd9:007d` model): mute, Clipguard, the headphone jack's mic/computer mix,
   low impedance mode and 48V phantom power, set on the device itself.
 - **Background operation**: closing the window keeps the virtual devices
-  running; enable *Start at Login* in the main menu and Crossfade launches
+  running; enable *Start at Login* in *Preferences* and Crossfade launches
   hidden on login, so your audio setup is always ready.
 - **Tray indicator**: a status icon shows at a glance whether your
   microphone is muted, toggles it, brings the window back and quits. Needs a
