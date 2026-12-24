@@ -1,3 +1,4 @@
+pub mod about;
 #[cfg(target_os = "linux")]
 pub mod blue_yeti;
 pub mod channel_settings;

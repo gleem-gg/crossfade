@@ -2508,24 +2508,7 @@ fn wire_actions(app: &Rc<App>, window: &adw::ApplicationWindow) {
     let win_weak = window.downgrade();
     about.connect_activate(move |_, _| {
         if let Some(win) = win_weak.upgrade() {
-            let dialog = adw::AboutDialog::builder()
-                .application_name("Gleem Crossfade")
-                .application_icon("gg.gleem.Crossfade")
-                .developer_name("René Preuß")
-                // libadwaita renders the Legal page as Pango markup without
-                // escaping it; a bare "&" would leave the page empty.
-                .copyright(glib::markup_escape_text(
-                    "© 2026 Anikeen UG (haftungsbeschränkt) & Co. KG",
-                ))
-                .version(version())
-                .comments(
-                    "Multi-mix virtual audio mixer. \
-                     Route hardware inputs and applications into independent \
-                     monitor, stream and any number of other mixes.",
-                )
-                .license_type(gtk::License::Apache20)
-                .build();
-            dialog.present(Some(&win));
+            super::about::open(&win, &version());
         }
     });
     window.add_action(&about);
