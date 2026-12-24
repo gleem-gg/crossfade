@@ -3,10 +3,13 @@
 //! its headphone jack) and the hardware mute.
 //!
 //! Gain and headphone volume are ordinary device volumes, so those go through
-//! the audio server, which also remembers them. The polar pattern isn't
-//! reachable over USB in any documented way; it stays on the mic's knob.
+//! the audio server, which also remembers them. The classic Yeti's polar
+//! pattern isn't reachable over USB: its HID interface only reports keys. The
+//! Yeti X and Yeti GX take more settings over Logitech's HID++ (on the Yeti X
+//! that includes the pattern), which isn't implemented; `microphone-usb.md`
+//! has what is known.
 //!
-//! The device ids and the meaning of the mixer elements come from
+//! The meaning of the mixer elements and some of the device ids come from
 //! https://github.com/JackRozells/blueyeti-linux (MIT).
 
 use std::fs;
@@ -19,10 +22,15 @@ use alsa::mixer::{MilliBel, Mixer, Selem, SelemChannelId, SelemId};
 /// by the "Yeti" in their product name.
 const KNOWN_IDS: &[(u16, u16)] = &[
     (0xb58e, 0x9e84), // Yeti
+    (0xb58e, 0x0005), // Yeti Nano
+    (0x046d, 0x0ab7), // Yeti (Logitech; calls itself just "Blue Microphones")
+    (0x046d, 0x0ab1), // Yeti Nano (Logitech)
+    (0x046d, 0x0aaf), // Yeti X (Logitech)
+    (0x046d, 0x0afc), // Yeti GX (Logitech)
+    // Listed by blueyeti-linux, which could not confirm them.
     (0xb58e, 0x9e82), // Yeti Nano
     (0xb58e, 0x9e8b), // Yeti X
     (0xb58e, 0x9e8c), // Yeti X
-    (0x046d, 0x0ab7), // Yeti (Logitech; calls itself just "Blue Microphones")
     (0x046d, 0x0abe), // Yeti X (Logitech)
 ];
 
@@ -233,6 +241,7 @@ mod tests {
         assert_eq!(parse_usb_id("046d:0ab7\n"), Some((0x046d, 0x0ab7)));
         assert_eq!(parse_usb_id("nonsense"), None);
         assert!(is_yeti((0x046d, 0x0ab7), "Blue Microphones"));
+        assert!(is_yeti((0x046d, 0x0aaf), ""));
         assert!(is_yeti((0xb58e, 0x0001), "Yeti Stereo Microphone"));
         // Logitech's G733 headset and Blue's Snowball are not Yetis.
         assert!(!is_yeti((0x046d, 0x0ab5), "G733 Gaming Headset"));

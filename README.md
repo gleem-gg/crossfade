@@ -104,7 +104,10 @@ every channel's level in every mix at once.
 - **Blue Yeti controls** (Linux; *Blue Yeti…* in the main menu): gain,
   hardware mute, headphone volume and the sidetone — hearing yourself in the
   mic's headphone jack — which is applied again whenever the mic is
-  connected. The polar pattern stays on the mic's knob.
+  connected. The polar pattern stays on the mic itself.
+- **Wave XLR controls** (Linux; *Wave XLR…* in the main menu, original
+  `0fd9:007d` model): mute, Clipguard, the headphone jack's mic/computer mix,
+  low impedance mode and 48V phantom power, set on the device itself.
 - **Background operation**: closing the window keeps the virtual devices
   running; enable *Start at Login* in the main menu and Crossfade launches
   hidden on login, so your audio setup is always ready.

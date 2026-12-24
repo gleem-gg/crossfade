@@ -22,6 +22,8 @@ pub mod tray;
 #[cfg(target_os = "linux")]
 pub mod wave_watchdog;
 pub mod wave_xlr;
+#[cfg(target_os = "linux")]
+pub mod wave_xlr_controls;
 pub mod window;
 
 use std::cell::{Cell, RefCell};

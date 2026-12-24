@@ -14,10 +14,12 @@
 //! - `usb`: the firmware restart (DFU_DETACH + bootloader reset) over usbfs.
 //!   Runs on a worker thread.
 //!
-//! `ui::wave_watchdog` drives all three from the main loop.
+//! `ui::wave_watchdog` drives all three from the main loop. Unrelated to
+//! stalls, `xlr` reads and writes the Wave XLR's own settings.
 
 pub mod probe;
 pub mod usb;
+pub mod xlr;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

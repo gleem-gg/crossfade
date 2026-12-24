@@ -199,14 +199,14 @@ pub fn restart_firmware(
 
 /// `struct usbdevfs_ctrltransfer` from <linux/usbdevice_fs.h>.
 #[repr(C)]
-struct CtrlTransfer {
-    request_type: u8,
-    request: u8,
-    value: u16,
-    index: u16,
-    length: u16,
-    timeout: u32,
-    data: *mut libc::c_void,
+pub(super) struct CtrlTransfer {
+    pub request_type: u8,
+    pub request: u8,
+    pub value: u16,
+    pub index: u16,
+    pub length: u16,
+    pub timeout: u32,
+    pub data: *mut libc::c_void,
 }
 
 const fn ioc(dir: u32, nr: u32, size: usize) -> u32 {
@@ -216,9 +216,9 @@ const fn ioc(dir: u32, nr: u32, size: usize) -> u32 {
 /// `_IO('U', 20)`
 const USBDEVFS_RESET: u32 = ioc(0, 20, 0);
 /// `_IOWR('U', 0, struct usbdevfs_ctrltransfer)`
-const USBDEVFS_CONTROL: u32 = ioc(3, 0, std::mem::size_of::<CtrlTransfer>());
+pub(super) const USBDEVFS_CONTROL: u32 = ioc(3, 0, std::mem::size_of::<CtrlTransfer>());
 /// `_IOR('U', 15, unsigned int)`
-const USBDEVFS_CLAIMINTERFACE: u32 = ioc(2, 15, std::mem::size_of::<libc::c_uint>());
+pub(super) const USBDEVFS_CLAIMINTERFACE: u32 = ioc(2, 15, std::mem::size_of::<libc::c_uint>());
 
 /// DFU class request DETACH, host-to-device, class, recipient interface.
 const DFU_DETACH: u8 = 0x00;
@@ -245,17 +245,18 @@ impl UsbFs {
         }
     }
 
-    fn ioctl(file: &std::fs::File, request: u32, arg: *mut libc::c_void) -> io::Result<()> {
+    /// Returns the ioctl's result: for CONTROL, the bytes transferred.
+    pub(super) fn ioctl(
+        file: &std::fs::File,
+        request: u32,
+        arg: *mut libc::c_void,
+    ) -> io::Result<usize> {
         use std::os::fd::AsRawFd;
         // SAFETY: `request` is a usbfs ioctl whose argument is unused
         // (RESET), a live `CtrlTransfer` (CONTROL) or a live `c_uint`
         // interface number (CLAIMINTERFACE), each correctly laid out.
         let r = unsafe { libc::ioctl(file.as_raw_fd(), request as _, arg) };
-        if r < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+        usize::try_from(r).map_err(|_| io::Error::last_os_error())
     }
 }
 
@@ -274,7 +275,7 @@ impl UsbBus for UsbFs {
 
     fn reset(&mut self, node: &Path) -> io::Result<()> {
         let file = Self::open(node)?;
-        Self::ioctl(&file, USBDEVFS_RESET, std::ptr::null_mut())
+        Self::ioctl(&file, USBDEVFS_RESET, std::ptr::null_mut()).map(|_| ())
     }
 
     fn dfu_detach(&mut self, node: &Path, interface: u8) -> io::Result<()> {
@@ -293,7 +294,7 @@ impl UsbBus for UsbFs {
             timeout: u32::from(DETACH_TIMEOUT_MS),
             data: std::ptr::null_mut(),
         };
-        Self::ioctl(&file, USBDEVFS_CONTROL, (&raw mut req).cast())
+        Self::ioctl(&file, USBDEVFS_CONTROL, (&raw mut req).cast()).map(|_| ())
     }
 
     fn sleep(&mut self, d: Duration) {

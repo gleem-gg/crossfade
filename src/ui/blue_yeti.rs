@@ -123,7 +123,7 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: YetiDeps) {
     // ---- Microphone ----------------------------------------------------------
     let group = adw::PreferencesGroup::builder()
         .title("Microphone")
-        .description("The polar pattern can only be changed with the knob on the microphone.")
+        .description("The polar pattern can only be changed on the microphone itself.")
         .build();
     if let Some(src) = deps
         .manager

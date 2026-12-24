@@ -1,4 +1,5 @@
-//! Elgato Wave XLR settings: the microphone gain and headphone output
+//! Elgato Wave XLR settings. The device's own switches (Linux) are in
+//! `wave_xlr_controls`; here, the microphone gain and headphone output
 //! volume stored here are re-applied every time Crossfade starts, working
 //! around a firmware bug where the device occasionally forgets its levels.
 //!
@@ -174,6 +175,10 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: XlrDeps) -> adw::Dialog {
     content.set_margin_start(16);
     content.set_margin_end(16);
     content.append(&group);
+    #[cfg(target_os = "linux")]
+    if let Some(settings) = super::wave_xlr_controls::group(&dialog) {
+        content.append(&settings);
+    }
 
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
