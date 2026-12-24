@@ -4,17 +4,24 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::glib;
 
-use crate::audio::AudioManager;
+use crate::audio::{AudioManager, SinkEntry, SourceEntry};
 use crate::config::Config;
-use crate::yeti::{self, Controls};
+use crate::yeti::{self, Controls, Yeti};
 
-/// How often the open dialog picks up changes made on the mic itself.
+/// How often the open dialog looks for the mic and for changes made elsewhere.
 const POLL: Duration = Duration::from_millis(500);
+
+/// How long a mic that was just plugged in may take to show up in the audio
+/// server, in `POLL`s, before the dialog does without its volumes.
+const SERVER_WAIT: u32 = 6;
+
+/// How long a volume slider the user moved ignores the server's value.
+const FOLLOW_PAUSE: Duration = Duration::from_millis(1500);
 
 pub struct YetiDeps {
     pub config: Rc<RefCell<Config>>,
@@ -81,10 +88,45 @@ fn missing_page() -> adw::StatusPage {
     let page = adw::StatusPage::builder()
         .icon_name("audio-input-microphone-symbolic")
         .title("No Blue Yeti Detected")
-        .description("Connect a Blue Yeti microphone and open this dialog again.")
+        .description("Connect a Blue Yeti microphone to see its settings.")
         .build();
     page.set_size_request(-1, 320);
     page
+}
+
+/// The connected mic, with its devices in the audio server.
+#[derive(Clone)]
+struct Found {
+    mic: Yeti,
+    source: Option<SourceEntry>,
+    sink: Option<SinkEntry>,
+}
+
+impl Found {
+    fn look(manager: &AudioManager) -> Option<Self> {
+        let mic = yeti::find()?;
+        let source = manager
+            .sources()
+            .into_iter()
+            .find(|s| !s.is_monitor && mic.owns(&s.name));
+        let sink = manager.output_sinks().into_iter().find(|s| mic.owns(&s.name));
+        Some(Self { mic, source, sink })
+    }
+
+    /// Would the dialog show the same rows for both?
+    fn same_devices(&self, other: &Self) -> bool {
+        self.mic == other.mic
+            && self.source.as_ref().map(|s| &s.name) == other.source.as_ref().map(|s| &s.name)
+            && self.sink.as_ref().map(|s| &s.name) == other.sink.as_ref().map(|s| &s.name)
+    }
+}
+
+/// The dialog's content for one connected mic.
+struct Page {
+    found: Found,
+    root: gtk::ScrolledWindow,
+    /// Shows the mic's current state; false when it can't be read anymore.
+    refresh: Box<dyn Fn(&Found) -> bool>,
 }
 
 pub fn open(parent: &impl IsA<gtk::Widget>, deps: YetiDeps) {
@@ -96,20 +138,104 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: YetiDeps) {
     toolbar.add_top_bar(&adw::HeaderBar::new());
     dialog.set_child(Some(&toolbar));
 
-    let found = yeti::find().and_then(|y| match Controls::open(&y) {
-        Ok(c) => Some((y, Rc::new(c))),
+    let deps = Rc::new(deps);
+    // The poll below tries again, but one message per dialog is enough.
+    let reported = Cell::new(false);
+    let build = move |deps: &Rc<YetiDeps>, found| match build_page(deps, found) {
+        Ok(page) => Some(page),
         Err(e) => {
-            eprintln!("gleem-crossfade: could not open the Blue Yeti's mixer: {e}");
+            if !reported.replace(true) {
+                eprintln!("gleem-crossfade: could not open the Blue Yeti's mixer: {e}");
+            }
             None
         }
-    });
-    let Some((mic, controls)) = found else {
-        toolbar.set_content(Some(&missing_page()));
-        dialog.present(Some(parent));
-        return;
     };
+    let mut page = Found::look(&deps.manager).and_then(|f| build(&deps, f));
+    match &page {
+        Some(page) => toolbar.set_content(Some(&page.root)),
+        None => toolbar.set_content(Some(&missing_page())),
+    }
 
-    let deps = Rc::new(deps);
+    // Follow the mic being unplugged and connected again, and changes made
+    // elsewhere, while the dialog is open.
+    let poll = {
+        let toolbar = toolbar.downgrade();
+        let mut waited = 0;
+        glib::timeout_add_local(POLL, move || {
+            let Some(toolbar) = toolbar.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let found = Found::look(&deps.manager);
+            if let (Some(page), Some(now)) = (&page, &found)
+                && page.found.same_devices(now)
+                && (page.refresh)(now)
+            {
+                return glib::ControlFlow::Continue;
+            }
+            let was_shown = page.take().is_some();
+            // The server lists the mic a moment after the kernel does.
+            page = match found {
+                Some(f) if f.source.is_some() || waited >= SERVER_WAIT => build(&deps, f),
+                Some(_) => {
+                    waited += 1;
+                    None
+                }
+                None => {
+                    waited = 0;
+                    None
+                }
+            };
+            if let Some(page) = &page {
+                waited = 0;
+                toolbar.set_content(Some(&page.root));
+            } else if was_shown {
+                toolbar.set_content(Some(&missing_page()));
+            }
+            glib::ControlFlow::Continue
+        })
+    };
+    let poll = Cell::new(Some(poll));
+    dialog.connect_closed(move |_| {
+        // Removing a source that is already gone panics.
+        if let Some(id) = poll.take()
+            && let Some(source) = glib::MainContext::default().find_source_by_id(&id)
+        {
+            source.destroy();
+        }
+    });
+    dialog.present(Some(parent));
+}
+
+/// Connect a volume slider to the audio server. Returns what moves it to the
+/// server's value, unless the user just moved it.
+fn drive_volume(scale: &gtk::Scale, set: impl Fn(f64) + 'static) -> Box<dyn Fn(f64)> {
+    let following = Rc::new(Cell::new(false));
+    let touched = Rc::new(Cell::new(None::<Instant>));
+    {
+        let (following, touched) = (following.clone(), touched.clone());
+        scale.connect_value_changed(move |s| {
+            if !following.get() {
+                touched.set(Some(Instant::now()));
+                set(s.value());
+            }
+        });
+    }
+    let scale = scale.clone();
+    Box::new(move |percent: f64| {
+        let percent = percent.clamp(0.0, 100.0);
+        if touched.get().is_some_and(|t| t.elapsed() < FOLLOW_PAUSE)
+            || (scale.value() - percent).abs() < 1.0
+        {
+            return;
+        }
+        following.set(true);
+        scale.set_value(percent);
+        following.set(false);
+    })
+}
+
+fn build_page(deps: &Rc<YetiDeps>, found: Found) -> alsa::Result<Page> {
+    let controls = Rc::new(Controls::open(&found.mic)?);
     let state = controls.state();
     // Set while the poll below moves widgets, so that isn't written back.
     let syncing = Rc::new(Cell::new(false));
@@ -125,12 +251,7 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: YetiDeps) {
         .title("Microphone")
         .description("The polar pattern can only be changed on the microphone itself.")
         .build();
-    if let Some(src) = deps
-        .manager
-        .sources()
-        .into_iter()
-        .find(|s| !s.is_monitor && mic.owns(&s.name))
-    {
+    let follow_gain = found.source.as_ref().map(|src| {
         let max = controls.max_gain_db();
         let (row, scale) = slider_row(
             "Gain",
@@ -138,10 +259,10 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: YetiDeps) {
             src.volume.clamp(0.0, 100.0),
             move |v| format_volume(v, max),
         );
-        let deps = deps.clone();
-        scale.connect_value_changed(move |s| deps.manager.set_source_volume(&src.name, s.value()));
         group.add(&row);
-    }
+        let (deps, name) = (deps.clone(), src.name.clone());
+        drive_volume(&scale, move |v| deps.manager.set_source_volume(&name, v))
+    });
     let mute_row = state.muted.map(|muted| {
         let row = adw::SwitchRow::builder()
             .title("Mute")
@@ -211,7 +332,7 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: YetiDeps) {
     }
 
     // ---- Headphones ----------------------------------------------------------
-    if let Some(sink) = deps.manager.output_sinks().into_iter().find(|s| mic.owns(&s.name)) {
+    let follow_volume = found.sink.as_ref().map(|sink| {
         let group = adw::PreferencesGroup::builder().title("Headphone Jack").build();
         let (row, scale) = slider_row(
             "Volume",
@@ -219,59 +340,46 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: YetiDeps) {
             sink.volume.clamp(0.0, 100.0),
             |v| format_volume(v, None),
         );
-        let deps = deps.clone();
-        scale.connect_value_changed(move |s| deps.manager.set_sink_volume(&sink.name, s.value()));
         group.add(&row);
         content.append(&group);
-    }
+        let (deps, name) = (deps.clone(), sink.name.clone());
+        drive_volume(&scale, move |v| deps.manager.set_sink_volume(&name, v))
+    });
 
-    let scroller = gtk::ScrolledWindow::builder()
+    let root = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .propagate_natural_height(true)
         .child(&content)
         .build();
-    toolbar.set_content(Some(&scroller));
-
-    // Follow changes made elsewhere while the dialog is open.
-    let poll = {
-        let toolbar = toolbar.downgrade();
-        glib::timeout_add_local(POLL, move || {
-            let Some(toolbar) = toolbar.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            if controls.refresh().is_err() || yeti::find().as_ref() != Some(&mic) {
-                toolbar.set_content(Some(&missing_page()));
-                return glib::ControlFlow::Break;
-            }
-            let now = controls.state();
-            syncing.set(true);
-            if let (Some(row), Some(muted)) = (&mute_row, now.muted) {
-                row.set_active(muted);
-            }
-            if let (Some(row), Some(on)) = (&sidetone_row, now.sidetone) {
-                row.set_active(on);
-            }
-            // The mic rounds levels to its own steps (about 1.5 dB); only
-            // follow real changes, or the slider would jump under the user.
-            if let (Some((_, scale)), Some(db)) = (&level, now.sidetone_db)
-                && (scale.value() - db).abs() > 2.0
-            {
-                scale.set_value(db);
-            }
-            syncing.set(false);
-            glib::ControlFlow::Continue
-        })
-    };
-    let poll = Cell::new(Some(poll));
-    dialog.connect_closed(move |_| {
-        // Already gone if the mic was unplugged; removing it again panics.
-        if let Some(id) = poll.take()
-            && let Some(source) = glib::MainContext::default().find_source_by_id(&id)
-        {
-            source.destroy();
+    let refresh = Box::new(move |found: &Found| {
+        if controls.refresh().is_err() {
+            return false;
         }
+        let now = controls.state();
+        syncing.set(true);
+        if let (Some(row), Some(muted)) = (&mute_row, now.muted) {
+            row.set_active(muted);
+        }
+        if let (Some(row), Some(on)) = (&sidetone_row, now.sidetone) {
+            row.set_active(on);
+        }
+        // The mic rounds levels to its own steps (about 1.5 dB); only
+        // follow real changes, or the slider would jump under the user.
+        if let (Some((_, scale)), Some(db)) = (&level, now.sidetone_db)
+            && (scale.value() - db).abs() > 2.0
+        {
+            scale.set_value(db);
+        }
+        syncing.set(false);
+        if let (Some(follow), Some(source)) = (&follow_gain, &found.source) {
+            follow(source.volume);
+        }
+        if let (Some(follow), Some(sink)) = (&follow_volume, &found.sink) {
+            follow(sink.volume);
+        }
+        true
     });
-    dialog.present(Some(parent));
+    Ok(Page { found, root, refresh })
 }
 
 #[cfg(test)]
