@@ -107,6 +107,10 @@ struct App {
     /// while the device is absent, set on each appearance.
     xlr_mic_hold: Cell<Option<Instant>>,
     xlr_out_hold: Cell<Option<Instant>>,
+    /// USB address of the Blue Yeti whose sidetone was restored; None while
+    /// there is none, so a replug restores it again.
+    #[cfg(target_os = "linux")]
+    yeti_restored: RefCell<Option<String>>,
     /// Forces every strip and the add-channel card to the same width.
     strip_size_group: gtk::SizeGroup,
     midi_learn: RefCell<Option<LearnRequest>>,
@@ -255,6 +259,8 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
     let menu_settings = gio::Menu::new();
     menu_settings.append(Some("Audio Setup…"), Some("win.setup"));
     menu_settings.append(Some("Wave XLR…"), Some("win.wave-xlr"));
+    #[cfg(target_os = "linux")]
+    menu_settings.append(Some("Blue Yeti…"), Some("win.blue-yeti"));
     menu_settings.append(Some("MIDI Controllers…"), Some("win.midi"));
     menu_settings.append(Some("Add Mix…"), Some("win.add-mix"));
     #[cfg(target_os = "linux")]
@@ -399,6 +405,8 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
         setup_prompted: Cell::new(false),
         xlr_mic_hold: Cell::new(None),
         xlr_out_hold: Cell::new(None),
+        #[cfg(target_os = "linux")]
+        yeti_restored: RefCell::new(None),
         strip_size_group,
         midi_learn: RefCell::new(None),
         midi_pickup: RefCell::new(HashMap::new()),
@@ -551,6 +559,8 @@ fn wire_audio_events(app: &Rc<App>) {
             AudioEvent::DevicesChanged => {
                 refresh_devices(&app);
                 restore_wave_xlr(&app);
+                #[cfg(target_os = "linux")]
+                restore_blue_yeti(&app);
                 let hook = app.setup_hook.borrow().clone();
                 if let Some(refresh) = hook {
                     refresh();
@@ -2246,6 +2256,44 @@ fn enforce_xlr_volume(
     }
 }
 
+// ---- Blue Yeti --------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn open_blue_yeti(app: &Rc<App>) {
+    let Some(window) = app.window.upgrade() else {
+        return;
+    };
+    let on_changed: Rc<dyn Fn()> = {
+        let app = app.clone();
+        Rc::new(move || schedule_save(&app))
+    };
+    super::blue_yeti::open(
+        &window,
+        super::blue_yeti::YetiDeps {
+            config: app.config.clone(),
+            manager: app.manager.clone(),
+            on_changed,
+        },
+    );
+}
+
+/// Write the stored sidetone to a Blue Yeti once per appearance. Nothing
+/// else restores it after a replug: the audio server only manages the gain
+/// and the headphone volume.
+#[cfg(target_os = "linux")]
+fn restore_blue_yeti(app: &Rc<App>) {
+    let found = crate::yeti::find();
+    let address = found.as_ref().map(|y| y.usb_address.clone());
+    if *app.yeti_restored.borrow() == address {
+        return;
+    }
+    *app.yeti_restored.borrow_mut() = address;
+    if let Some(yeti) = found {
+        let stored = app.config.borrow().blue_yeti.clone();
+        crate::yeti::restore(yeti, stored.sidetone, stored.sidetone_db);
+    }
+}
+
 /// Watch connected Elgato Waves for a firmware wedge and restart them (see
 /// `crate::wave`).
 #[cfg(target_os = "linux")]
@@ -2420,6 +2468,14 @@ fn wire_actions(app: &Rc<App>, window: &adw::ApplicationWindow) {
         xlr_action.connect_activate(move |_, _| open_wave_xlr(&app));
     }
     window.add_action(&xlr_action);
+
+    #[cfg(target_os = "linux")]
+    {
+        let yeti_action = gio::SimpleAction::new("blue-yeti", None);
+        let app = app.clone();
+        yeti_action.connect_activate(move |_, _| open_blue_yeti(&app));
+        window.add_action(&yeti_action);
+    }
 
     let about = gio::SimpleAction::new("about", None);
     let win_weak = window.downgrade();

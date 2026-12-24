@@ -101,6 +101,10 @@ every channel's level in every mix at once.
   their firmware from wedging on hotplug, and a Wave that stalls anyway
   (silent microphone, frozen clock) is detected and restarted without
   replugging — automatically, or after asking, as set in the main menu.
+- **Blue Yeti controls** (Linux; *Blue Yeti…* in the main menu): gain,
+  hardware mute, headphone volume and the sidetone — hearing yourself in the
+  mic's headphone jack — which is applied again whenever the mic is
+  connected. The polar pattern stays on the mic's knob.
 - **Background operation**: closing the window keeps the virtual devices
   running; enable *Start at Login* in the main menu and Crossfade launches
   hidden on login, so your audio setup is always ready.

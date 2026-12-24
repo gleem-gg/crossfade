@@ -674,6 +674,15 @@ pub struct WaveXlrConfig {
     pub output_volume: Option<f64>,
 }
 
+/// Sidetone (hearing yourself in the mic's headphone jack) re-applied to a
+/// Blue Yeti whenever it appears (Linux; see `yeti`). `None` = leave alone.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BlueYetiConfig {
+    pub sidetone: Option<bool>,
+    pub sidetone_db: Option<f64>,
+}
+
 /// What kind of MIDI message a binding listens for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -930,6 +939,7 @@ pub struct Config {
     /// produce a notice instead of the full dialog.
     pub setup_done: bool,
     pub wave_xlr: WaveXlrConfig,
+    pub blue_yeti: BlueYetiConfig,
     /// Restart the firmware of an Elgato Wave that stopped passing audio
     /// without asking first (Linux; see `wave`). On by default: the
     /// alternative is unplugging the device.
@@ -973,6 +983,7 @@ impl Config {
             legacy_vod_mix_enabled: false,
             setup_done: false,
             wave_xlr: WaveXlrConfig::default(),
+            blue_yeti: BlueYetiConfig::default(),
             wave_auto_restart: true,
             midi: MidiConfig::default(),
             linux_audio: LinuxAudioConfig::default(),

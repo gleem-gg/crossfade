@@ -16,6 +16,8 @@ mod update;
 mod vst;
 #[cfg(target_os = "linux")]
 mod wave;
+#[cfg(target_os = "linux")]
+mod yeti;
 
 use std::cell::Cell;
 use std::rc::Rc;

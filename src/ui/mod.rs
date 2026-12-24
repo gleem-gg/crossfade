@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+pub mod blue_yeti;
 pub mod channel_settings;
 pub mod channel_strip;
 pub mod dbus;
