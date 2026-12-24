@@ -29,7 +29,7 @@ use libpulse_glib_binding as pulse_glib;
 use pulse::callbacks::ListResult;
 use pulse::context::subscribe::{Facility, InterestMaskSet};
 use pulse::context::{Context, FlagSet as CtxFlagSet, State as CtxState};
-use pulse::def::{BufferAttr, SinkFlagSet};
+use pulse::def::{BufferAttr, PortAvailable, SinkFlagSet};
 use pulse::proplist::{properties, Proplist};
 use pulse::sample::{Format, Spec};
 use pulse::stream::{FlagSet as StreamFlagSet, PeekResult, State as StreamState, Stream};
@@ -167,6 +167,24 @@ fn device_stem(name: &str) -> Option<&str> {
         _ => rest,
     };
     rest.rsplit_once('.').map(|(stem, _)| stem)
+}
+
+/// A sound device's sink that an output mix may fall back to.
+struct FallbackSink {
+    name: String,
+    /// WirePlumber's own ranking of default device candidates.
+    priority: i32,
+    /// The active port is known to have nothing plugged in.
+    unplugged: bool,
+}
+
+/// The device to play on when the default sink is one of our own: the one
+/// WirePlumber ranks highest, preferring those not known to be unplugged.
+fn best_fallback(sinks: &[FallbackSink]) -> Option<&str> {
+    sinks
+        .iter()
+        .max_by_key(|s| (!s.unplugged, s.priority))
+        .map(|s| s.name.as_str())
 }
 
 /// Addresses one managed loopback, for the fast post-load volume apply.
@@ -307,6 +325,8 @@ struct Inner {
     config: Rc<RefCell<Config>>,
     owned_modules: HashSet<u32>,
     sinks: Vec<(u32, SinkEntry)>,
+    /// The listed sinks that belong to a sound device (see best_fallback).
+    fallback_sinks: Vec<FallbackSink>,
     sources: Vec<SourceEntry>,
     sink_inputs: HashMap<u32, SinkInputEntry>,
     source_outputs: HashMap<u32, SourceOutputEntry>,
@@ -1697,9 +1717,26 @@ impl PulseManager {
         }
         let weak = Rc::downgrade(rc);
         let acc: Rc<RefCell<Vec<(u32, SinkEntry)>>> = Rc::default();
+        let fallbacks: Rc<RefCell<Vec<FallbackSink>>> = Rc::default();
         let _ = intro.get_sink_info_list(move |res| match res {
             ListResult::Item(s) => {
                 if let Some(name) = s.name.as_ref() {
+                    // Only sound devices have a device API; virtual sinks
+                    // (ours, or another app's that may play into ours) don't.
+                    if !name.starts_with(OWN_PREFIX) && s.proplist.get_str("device.api").is_some() {
+                        fallbacks.borrow_mut().push(FallbackSink {
+                            name: name.to_string(),
+                            priority: s
+                                .proplist
+                                .get_str("priority.session")
+                                .and_then(|p| p.parse().ok())
+                                .unwrap_or(0),
+                            unplugged: s
+                                .active_port
+                                .as_ref()
+                                .is_some_and(|p| p.available == PortAvailable::No),
+                        });
+                    }
                     acc.borrow_mut().push((
                         s.index,
                         SinkEntry {
@@ -1722,7 +1759,11 @@ impl PulseManager {
                 let Some(rc) = weak.upgrade() else {
                     return;
                 };
-                rc.borrow_mut().sinks = acc.take();
+                {
+                    let mut inner = rc.borrow_mut();
+                    inner.sinks = acc.take();
+                    inner.fallback_sinks = fallbacks.take();
+                }
                 Self::refresh_sources(&rc);
             }
         });
@@ -1921,8 +1962,9 @@ impl PulseManager {
     }
 
     /// Sink a hardware-output mix plays on: its configured device when
-    /// present, else the default sink unless that is one of our own. `None`
-    /// for a microphone mix.
+    /// present, else the default sink. When that is one of our own (the
+    /// user made a channel the system's output), the best sound device
+    /// takes its place. `None` for a microphone mix.
     fn output_target(inner: &Inner, mix: MixId) -> Option<String> {
         let cfg = inner.config.borrow();
         let Some(MixKind::Output { device }) = cfg.mix(mix).map(|m| &m.kind) else {
@@ -1931,11 +1973,11 @@ impl PulseManager {
         device
             .as_ref()
             .and_then(|d| inner.sink_named(d).map(|e| e.name.clone()))
-            .or_else(|| {
-                inner
-                    .default_sink
-                    .clone()
-                    .filter(|d| !d.starts_with(OWN_PREFIX))
+            .or_else(|| match inner.default_sink.as_deref() {
+                Some(d) if d.starts_with(OWN_PREFIX) => {
+                    best_fallback(&inner.fallback_sinks).map(str::to_string)
+                }
+                default => default.map(str::to_string),
             })
     }
 
@@ -3374,7 +3416,23 @@ impl PulseManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{device_stem, resolve_device};
+    use super::{best_fallback, device_stem, resolve_device, FallbackSink};
+
+    #[test]
+    fn best_fallback_prefers_plugged_in_then_priority() {
+        let sink = |name: &str, priority, unplugged| FallbackSink {
+            name: name.to_string(),
+            priority,
+            unplugged,
+        };
+        let mut sinks = vec![sink("hdmi", 696, false), sink("usb", 1109, true)];
+        assert_eq!(best_fallback(&sinks), Some("hdmi"));
+        sinks.push(sink("analog", 1009, false));
+        assert_eq!(best_fallback(&sinks), Some("analog"));
+        // A device that says it's unplugged still beats silence.
+        assert_eq!(best_fallback(&[sink("usb", 1109, true)]), Some("usb"));
+        assert_eq!(best_fallback(&[]), None);
+    }
 
     #[test]
     fn resolve_device_accepts_wireplumbers_dedup_suffix() {
