@@ -9,20 +9,25 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::glib;
 
-use crate::wave::xlr::{self, Change, Session};
+use crate::wave::xlr::{self, Change, Session, Settings};
 
 /// How often results of the USB worker are picked up.
 const TICK: Duration = Duration::from_millis(100);
 
 const DESCRIPTION: &str = "Set on the Wave XLR itself, which may reset them when it loses power.";
 
-/// The group, or `None` when no supported Wave XLR is connected. Talks to
-/// the device until `dialog` closes.
-pub fn group(dialog: &adw::Dialog) -> Option<adw::PreferencesGroup> {
-    if !xlr::connected() {
-        return None;
-    }
-    let session = Rc::new(RefCell::new(Session::start()));
+/// Start talking to the device, if a supported Wave XLR is connected.
+pub fn connect() -> Option<Rc<RefCell<Session>>> {
+    xlr::find().map(|_| Rc::new(RefCell::new(Session::start())))
+}
+
+/// The group. Until `dialog` closes, `on_state` gets everything the device
+/// reports, for the volume rows above.
+pub fn group(
+    dialog: &adw::Dialog,
+    session: &Rc<RefCell<Session>>,
+    on_state: impl Fn(&Settings) + 'static,
+) -> adw::PreferencesGroup {
     // Set while rows are moved to the device's state, so that isn't sent back.
     let syncing = Rc::new(Cell::new(false));
 
@@ -113,6 +118,7 @@ pub fn group(dialog: &adw::Dialog) -> Option<adw::PreferencesGroup> {
             let update = session.borrow().poll();
             match update {
                 Some(Ok(now)) => {
+                    on_state(&now);
                     syncing.set(true);
                     mute.set_active(now.muted);
                     clipguard.set_active(now.clipguard);
@@ -140,7 +146,7 @@ pub fn group(dialog: &adw::Dialog) -> Option<adw::PreferencesGroup> {
             timer.remove();
         }
     });
-    Some(group)
+    group
 }
 
 fn format_mix(percent: f64) -> String {

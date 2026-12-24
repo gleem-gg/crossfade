@@ -144,6 +144,11 @@ pub struct SinkEntry {
     /// Owning sound card, for same-card checks against sources.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub card: Option<u32>,
+    /// `volume` is the device's own. False when it is only computed in
+    /// software, as in a card's "Digital Stereo (IEC958)" profile: the
+    /// device's own level is something else then.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub hw_volume: bool,
 }
 
 /// Does this device name/description belong to an Elgato Wave XLR?

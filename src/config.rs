@@ -672,6 +672,10 @@ impl LinuxAudioConfig {
 pub struct WaveXlrConfig {
     pub mic_volume: Option<f64>,
     pub output_volume: Option<f64>,
+    /// Level of the headphone jack in dB (-60 to 0), used instead of
+    /// `output_volume` while the audio server's volume doesn't reach the
+    /// device (Linux; see `SinkEntry::hw_volume`).
+    pub headphone_db: Option<f64>,
 }
 
 /// Sidetone (hearing yourself in the mic's headphone jack) re-applied to a
@@ -1139,6 +1143,7 @@ impl Config {
         cfg.normalize_mixes();
         cfg.wave_xlr.mic_volume = cfg.wave_xlr.mic_volume.map(|v| v.clamp(0.0, 100.0));
         cfg.wave_xlr.output_volume = cfg.wave_xlr.output_volume.map(|v| v.clamp(0.0, 100.0));
+        cfg.wave_xlr.headphone_db = cfg.wave_xlr.headphone_db.map(|v| v.clamp(-60.0, 0.0));
 
         // MIDI: repair profile ids the same way as channel ids, then drop
         // bindings that reference channels or profiles that no longer exist

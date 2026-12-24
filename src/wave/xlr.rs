@@ -1,7 +1,9 @@
 //! Settings the original Elgato Wave XLR (`0fd9:007d`) only takes over its
 //! own USB protocol: mute, Clipguard, 48V phantom power, the headphone
-//! jack's mic/PC mix and the low impedance mode. Gain and headphone volume
-//! are ordinary device volumes and go through the audio server.
+//! jack's mic/PC mix and the low impedance mode. It also has the real gain
+//! and headphone level, dial included. Those are ordinary device volumes and
+//! set through the audio server, except for the headphones while the card's
+//! profile only gives them a software volume.
 //!
 //! The settings live in one 34-byte block, read and written whole with class
 //! requests. They are addressed to the vendor interface no driver binds, so
@@ -40,9 +42,13 @@ const INDEX: u16 = 0x3300 | INTERFACE as u16;
 const TIMEOUT_MS: u32 = 500;
 
 const BLOCK_LEN: usize = 34;
+/// Little-endian, 1/256 dB.
+const OFF_GAIN: usize = 0;
 const OFF_MUTE: usize = 4;
 const OFF_CLIPGUARD: usize = 5;
 const OFF_PHANTOM: usize = 6;
+/// Little-endian, signed, 1/256 dB.
+const OFF_HEADPHONES: usize = 9;
 /// Percent of microphone in the headphones, little-endian, 1/256 steps.
 const OFF_MIX: usize = 12;
 const OFF_LOW_IMPEDANCE: usize = 33;
@@ -57,11 +63,18 @@ fn known_api(major: u8, minor: u8) -> bool {
     major == 1 && (3..=6).contains(&minor)
 }
 
+pub const MAX_GAIN_DB: f64 = 75.0;
+pub const MIN_HEADPHONE_DB: f64 = -60.0;
+
 /// How often an open session picks up changes made on the device.
 const POLL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
+    /// Microphone gain, 0 to `MAX_GAIN_DB`.
+    pub gain_db: f64,
+    /// Level of the headphone jack, `MIN_HEADPHONE_DB` to 0.
+    pub headphone_db: f64,
     pub muted: bool,
     pub clipguard: bool,
     pub phantom: bool,
@@ -72,6 +85,7 @@ pub struct Settings {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Change {
+    HeadphoneDb(f64),
     Muted(bool),
     Clipguard(bool),
     Phantom(bool),
@@ -81,6 +95,9 @@ pub enum Change {
 
 fn decode(b: &Block) -> Settings {
     Settings {
+        gain_db: f64::from(u16::from_le_bytes([b[OFF_GAIN], b[OFF_GAIN + 1]])) / 256.0,
+        headphone_db: f64::from(i16::from_le_bytes([b[OFF_HEADPHONES], b[OFF_HEADPHONES + 1]]))
+            / 256.0,
         muted: b[OFF_MUTE] != 0,
         clipguard: b[OFF_CLIPGUARD] != 0,
         phantom: b[OFF_PHANTOM] != 0,
@@ -91,6 +108,11 @@ fn decode(b: &Block) -> Settings {
 
 fn patch(b: &mut Block, change: Change) {
     match change {
+        Change::HeadphoneDb(db) => {
+            // The device's own steps are 0.5 dB.
+            let raw = ((db.clamp(MIN_HEADPHONE_DB, 0.0) * 2.0).round() * 128.0) as i16;
+            b[OFF_HEADPHONES..OFF_HEADPHONES + 2].copy_from_slice(&raw.to_le_bytes());
+        }
         Change::Muted(on) => b[OFF_MUTE] = on.into(),
         Change::Clipguard(on) => b[OFF_CLIPGUARD] = on.into(),
         Change::Phantom(on) => b[OFF_PHANTOM] = on.into(),
@@ -177,9 +199,20 @@ fn find_in(sys_root: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Is a Wave XLR with these settings connected?
-pub fn connected() -> bool {
-    find_in(Path::new(probe::SYS_USB_DEVICES)).is_some()
+/// The connected Wave XLR's usbfs node; a replug or restart changes it.
+pub fn find() -> Option<PathBuf> {
+    find_in(Path::new(probe::SYS_USB_DEVICES))
+}
+
+/// Write the stored headphone level to a device that just appeared: the
+/// kernel's driver sets its own whenever it binds.
+pub fn restore_headphones(db: f64) {
+    std::thread::spawn(move || {
+        let r = Device::open().and_then(|mut d| exchange(&mut d, &[Change::HeadphoneDb(db)]));
+        if let Err(e) = r {
+            eprintln!("gleem-crossfade: could not restore the Wave XLR's headphone volume: {e}");
+        }
+    });
 }
 
 /// An open device with the settings interface claimed (until dropped).
@@ -187,7 +220,7 @@ struct Device(fs::File);
 
 impl Device {
     fn open() -> io::Result<Self> {
-        let node = find_in(Path::new(probe::SYS_USB_DEVICES))
+        let node = find()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not connected"))?;
         let file = fs::OpenOptions::new().read(true).write(true).open(node)?;
         let mut iface = libc::c_uint::from(INTERFACE);
@@ -366,7 +399,8 @@ mod tests {
 
     #[test]
     fn each_change_touches_only_its_own_bytes() {
-        let cases: [(Change, &[(usize, u8)]); 5] = [
+        let cases: [(Change, &[(usize, u8)]); 6] = [
+            (Change::HeadphoneDb(-23.6), &[(9, 0x80), (10, 0xe8)]),
             (Change::Muted(true), &[(4, 1)]),
             (Change::Clipguard(true), &[(5, 1)]),
             (Change::Phantom(true), &[(6, 1)]),
@@ -388,10 +422,18 @@ mod tests {
     #[test]
     fn reports_what_the_device_holds() {
         let mut dev = Fake::new();
-        let s = exchange(&mut dev, &[Change::MicMix(140.0), Change::Clipguard(true)]).unwrap();
+        dev.block[..2].copy_from_slice(&[0x80, 0x37]);
+        let changes = [
+            Change::MicMix(140.0),
+            Change::Clipguard(true),
+            Change::HeadphoneDb(-90.0),
+        ];
+        let s = exchange(&mut dev, &changes).unwrap();
         assert_eq!(
             s,
             Settings {
+                gain_db: 55.5,
+                headphone_db: -60.0,
                 muted: false,
                 clipguard: true,
                 phantom: false,
@@ -450,6 +492,8 @@ mod tests {
             sent: 0,
         };
         let state = |muted| Settings {
+            gain_db: 0.0,
+            headphone_db: 0.0,
             muted,
             clipguard: false,
             phantom: false,
@@ -502,6 +546,8 @@ mod tests {
         let before = read_block(&mut dev).unwrap();
         let old = decode(&before);
         let changes = [
+            // Only ever quieter: someone may be listening.
+            Change::HeadphoneDb(old.headphone_db - 6.0),
             Change::Clipguard(!old.clipguard),
             Change::MicMix(50.0),
             Change::MicMix(37.0),

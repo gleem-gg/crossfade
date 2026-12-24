@@ -87,6 +87,11 @@ The layout depends on the API version, bytes 0–1 (major, minor) of block
 is split up differently, so don't write to those. The length answered says
 nothing: a Wave XLR returns as many bytes as it is asked for.
 
+The kernel's driver sets the Wave XLR to 75 dB gain and -23.5 dB headphones
+whenever it binds. PipeWire's volume only reaches the device in profiles with a
+hardware mixer ("Analog Stereo"); in "Digital Stereo (IEC958)" the headphones
+stay at -23.5 dB, and the LED ring with them, whatever the volume slider says.
+
 ### Protocol B
 
 Vendor requests: read `0xC1`, write `0x41`, `bRequest 1`, `wValue` = block,

@@ -111,6 +111,9 @@ struct App {
     /// there is none, so a replug restores it again.
     #[cfg(target_os = "linux")]
     yeti_restored: RefCell<Option<String>>,
+    /// The Wave XLR (its USB node) that already got its headphone level.
+    #[cfg(target_os = "linux")]
+    xlr_headphones_restored: RefCell<Option<std::path::PathBuf>>,
     /// Forces every strip and the add-channel card to the same width.
     strip_size_group: gtk::SizeGroup,
     midi_learn: RefCell<Option<LearnRequest>>,
@@ -407,6 +410,8 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
         xlr_out_hold: Cell::new(None),
         #[cfg(target_os = "linux")]
         yeti_restored: RefCell::new(None),
+        #[cfg(target_os = "linux")]
+        xlr_headphones_restored: RefCell::new(None),
         strip_size_group,
         midi_learn: RefCell::new(None),
         midi_pickup: RefCell::new(HashMap::new()),
@@ -561,6 +566,8 @@ fn wire_audio_events(app: &Rc<App>) {
                 restore_wave_xlr(&app);
                 #[cfg(target_os = "linux")]
                 restore_blue_yeti(&app);
+                #[cfg(target_os = "linux")]
+                restore_xlr_headphones(&app);
                 let hook = app.setup_hook.borrow().clone();
                 if let Some(refresh) = hook {
                     refresh();
@@ -2253,6 +2260,26 @@ fn enforce_xlr_volume(
         && (current - pct).abs() > 1.0
     {
         apply(&name, pct);
+    }
+}
+
+/// Write the stored headphone level to the Wave XLR itself, once per
+/// appearance and only while the audio server's volume doesn't reach it.
+#[cfg(target_os = "linux")]
+fn restore_xlr_headphones(app: &Rc<App>) {
+    let Some(db) = app.config.borrow().wave_xlr.headphone_db else {
+        return;
+    };
+    // Its sink being there means the driver is done setting its own level.
+    let present = app.manager.wave_xlr_sink().is_some_and(|s| !s.hw_volume);
+    let node = present.then(crate::wave::xlr::find).flatten();
+    if *app.xlr_headphones_restored.borrow() == node {
+        return;
+    }
+    let found = node.is_some();
+    *app.xlr_headphones_restored.borrow_mut() = node;
+    if found {
+        crate::wave::xlr::restore_headphones(db);
     }
 }
 

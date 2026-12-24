@@ -8,8 +8,9 @@
 //! dB to lit segments through separate empirical curves for the mic input
 //! and the output (see wave-xlr.md).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Instant;
 
 use adw::prelude::*;
 
@@ -35,6 +36,11 @@ fn percent_to_db(percent: f64) -> f64 {
     60.0 * (percent / 100.0).log10()
 }
 
+#[cfg(target_os = "linux")]
+fn db_to_percent(db: f64) -> f64 {
+    100.0 * 10f64.powf(db / 60.0)
+}
+
 fn leds(curve: LedCurve, percent: f64) -> u32 {
     if percent <= 0.0 {
         return 0;
@@ -47,47 +53,105 @@ fn leds(curve: LedCurve, percent: f64) -> u32 {
     l.round().clamp(0.0, 25.0) as u32
 }
 
-fn detail(curve: LedCurve, percent: f64) -> String {
+/// `max_db` is what 100 % stands for on the device.
+fn detail(curve: LedCurve, percent: f64, max_db: f64) -> String {
     if percent <= 0.0 {
         return "0% · silent · ring dark".to_string();
     }
     format!(
         "{:.0}% · {:.1} dB · {} of 25 LEDs",
         percent,
-        percent_to_db(percent),
+        percent_to_db(percent) + max_db,
         leds(curve, percent)
     )
 }
 
+/// How long a slider the user moved ignores what the device reports: a
+/// change through the audio server takes a moment to get there.
+#[cfg(target_os = "linux")]
+const FOLLOW_PAUSE: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// One volume row: title, live detail subtitle and a percent slider.
-fn volume_row(
-    title: &str,
-    device: &str,
-    initial: f64,
+struct VolumeRow {
+    row: adw::ActionRow,
+    #[cfg(target_os = "linux")]
+    scale: gtk::Scale,
+    /// Set while `follow` moves the slider, so that isn't written back.
+    #[cfg(target_os = "linux")]
+    following: Rc<Cell<bool>>,
+    #[cfg(target_os = "linux")]
+    touched: Rc<Cell<Option<Instant>>>,
+    #[cfg(target_os = "linux")]
     curve: LedCurve,
-    on_value: impl Fn(f64) + 'static,
-) -> adw::ActionRow {
-    let row = adw::ActionRow::builder()
-        .title(title)
-        .subtitle(detail(curve, initial))
-        .use_markup(false)
-        .tooltip_text(device)
-        .build();
-    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 1.0);
-    scale.set_draw_value(false);
-    scale.set_width_request(200);
-    scale.set_valign(gtk::Align::Center);
-    scale.set_value(initial);
-    {
-        let row = row.clone();
-        scale.connect_value_changed(move |s| {
-            let v = s.value();
-            row.set_subtitle(&detail(curve, v));
-            on_value(v);
-        });
+    #[cfg(target_os = "linux")]
+    max_db: f64,
+}
+
+impl VolumeRow {
+    fn new(
+        title: &str,
+        device: &str,
+        (min, initial): (f64, f64),
+        curve: LedCurve,
+        max_db: f64,
+        on_value: impl Fn(f64) + 'static,
+    ) -> Self {
+        let row = adw::ActionRow::builder()
+            .title(title)
+            .subtitle(detail(curve, initial, max_db))
+            .use_markup(false)
+            .tooltip_text(device)
+            .build();
+        let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, min, 100.0, 1.0);
+        scale.set_draw_value(false);
+        scale.set_width_request(200);
+        scale.set_valign(gtk::Align::Center);
+        scale.set_value(initial);
+        let following = Rc::new(Cell::new(false));
+        let touched = Rc::new(Cell::new(None));
+        {
+            let row = row.downgrade();
+            let (following, touched) = (following.clone(), touched.clone());
+            scale.connect_value_changed(move |s| {
+                let v = s.value();
+                if let Some(row) = row.upgrade() {
+                    row.set_subtitle(&detail(curve, v, max_db));
+                }
+                if !following.get() {
+                    touched.set(Some(Instant::now()));
+                    on_value(v);
+                }
+            });
+        }
+        row.add_suffix(&scale);
+        Self {
+            row,
+            #[cfg(target_os = "linux")]
+            scale,
+            #[cfg(target_os = "linux")]
+            following,
+            #[cfg(target_os = "linux")]
+            touched,
+            #[cfg(target_os = "linux")]
+            curve,
+            #[cfg(target_os = "linux")]
+            max_db,
+        }
     }
-    row.add_suffix(&scale);
-    row
+
+    /// Show the level the device reports (its dial moves it too).
+    #[cfg(target_os = "linux")]
+    fn follow(&self, percent: f64) {
+        if self.touched.get().is_some_and(|t| t.elapsed() < FOLLOW_PAUSE) {
+            return;
+        }
+        self.following.set(true);
+        self.scale.set_value(percent);
+        self.following.set(false);
+        // Also when the slider was already there and said nothing.
+        self.row
+            .set_subtitle(&detail(self.curve, self.scale.value(), self.max_db));
+    }
 }
 
 pub fn open(parent: &impl IsA<gtk::Widget>, deps: XlrDeps) -> adw::Dialog {
@@ -123,7 +187,16 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: XlrDeps) -> adw::Dialog {
         )
         .build();
 
-    if let Some(src) = source {
+    // The device's own view, where it can be read: the audio server doesn't
+    // notice the dial, and may not control the headphone level at all.
+    #[cfg(target_os = "linux")]
+    let session = super::wave_xlr_controls::connect();
+    #[cfg(target_os = "linux")]
+    let max_gain_db = if session.is_some() { crate::wave::xlr::MAX_GAIN_DB } else { 0.0 };
+    #[cfg(not(target_os = "linux"))]
+    let max_gain_db = 0.0;
+
+    let mic_row = source.map(|src| {
         let initial = deps
             .config
             .borrow()
@@ -133,20 +206,29 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: XlrDeps) -> adw::Dialog {
             .clamp(0.0, 100.0);
         let deps = deps.clone();
         let name = src.name.clone();
-        group.add(&volume_row(
+        let row = VolumeRow::new(
             "Microphone Gain",
             &src.description,
-            initial,
+            (0.0, initial),
             LedCurve::Source,
+            max_gain_db,
             move |v| {
                 deps.manager.set_source_volume(&name, v);
                 deps.config.borrow_mut().wave_xlr.mic_volume = Some(v);
                 (deps.on_changed)();
             },
-        ));
-    }
+        );
+        group.add(&row.row);
+        row
+    });
 
-    if let Some(snk) = sink {
+    let output_row = sink.map(|snk| {
+        #[cfg(target_os = "linux")]
+        if let Some(session) = session.as_ref().filter(|_| !snk.hw_volume) {
+            let row = device_headphone_row(&deps, session, &snk);
+            group.add(&row.row);
+            return row;
+        }
         let initial = deps
             .config
             .borrow()
@@ -156,18 +238,23 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: XlrDeps) -> adw::Dialog {
             .clamp(0.0, 100.0);
         let deps = deps.clone();
         let name = snk.name.clone();
-        group.add(&volume_row(
+        let row = VolumeRow::new(
             "Headphone Volume",
             &snk.description,
-            initial,
+            (0.0, initial),
             LedCurve::Sink,
+            0.0,
             move |v| {
                 deps.manager.set_sink_volume(&name, v);
                 deps.config.borrow_mut().wave_xlr.output_volume = Some(v);
                 (deps.on_changed)();
             },
-        ));
-    }
+        );
+        group.add(&row.row);
+        row
+    });
+    #[cfg(not(target_os = "linux"))]
+    let _ = (mic_row, output_row);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 18);
     content.set_margin_top(12);
@@ -176,7 +263,16 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: XlrDeps) -> adw::Dialog {
     content.set_margin_end(16);
     content.append(&group);
     #[cfg(target_os = "linux")]
-    if let Some(settings) = super::wave_xlr_controls::group(&dialog) {
+    if let Some(session) = session {
+        let settings = super::wave_xlr_controls::group(&dialog, &session, move |now| {
+            if let Some(row) = &mic_row {
+                row.follow(db_to_percent(now.gain_db - max_gain_db));
+            }
+            if let Some(row) = &output_row {
+                row.follow(db_to_percent(now.headphone_db));
+                row.row.set_sensitive(true);
+            }
+        });
         content.append(&settings);
     }
 
@@ -189,4 +285,49 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: XlrDeps) -> adw::Dialog {
     dialog.set_child(Some(&toolbar));
     dialog.present(Some(parent));
     dialog
+}
+
+/// The headphone row while the audio server only has a software volume for
+/// the jack: sets the device's own level, and stores that instead.
+#[cfg(target_os = "linux")]
+fn device_headphone_row(
+    deps: &Rc<XlrDeps>,
+    session: &Rc<RefCell<crate::wave::xlr::Session>>,
+    sink: &crate::audio::SinkEntry,
+) -> VolumeRow {
+    use crate::wave::xlr::{Change, MIN_HEADPHONE_DB};
+    let min = db_to_percent(MIN_HEADPHONE_DB);
+    let (deps, session) = (deps.clone(), session.clone());
+    let row = VolumeRow::new(
+        "Headphone Volume",
+        &sink.description,
+        (min, min),
+        LedCurve::Sink,
+        0.0,
+        move |v| {
+            let db = percent_to_db(v);
+            session.borrow_mut().set(Change::HeadphoneDb(db));
+            deps.config.borrow_mut().wave_xlr.headphone_db = Some(db);
+            (deps.on_changed)();
+        },
+    );
+    // Until the device has said what its level is.
+    row.row.set_subtitle("Reading from the device…");
+    row.row.set_sensitive(false);
+    row
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn details_match_the_device() {
+        // What a real one reported: 55.5 dB of gain, headphones at -23.5 dB.
+        let mic = db_to_percent(55.5 - 75.0);
+        assert_eq!(detail(LedCurve::Source, mic, 75.0), "47% · 55.5 dB · 18 of 25 LEDs");
+        let out = db_to_percent(-23.5);
+        assert_eq!(detail(LedCurve::Sink, out, 0.0), "41% · -23.5 dB · 15 of 25 LEDs");
+        assert!((db_to_percent(-60.0) - 10.0).abs() < 1e-9);
+    }
 }
