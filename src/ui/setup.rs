@@ -11,7 +11,7 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::glib;
 
-use crate::audio::{AudioManager, MixId};
+use crate::audio::{AudioManager, MixId, SourceEntry};
 use crate::config::{Assignment, ChannelConfig, Config};
 
 /// Everything the dialog needs from the main window.
@@ -75,6 +75,25 @@ pub fn mic_channel(config: &Config) -> Option<&ChannelConfig> {
         })
 }
 
+/// Description of the connected capture device a channel records from. A
+/// monitor of an output is no microphone, so it doesn't count. After a fast
+/// replug WirePlumber may list the device as "<name>.2".
+fn chosen_mic(assignment: Option<&Assignment>, sources: &[SourceEntry]) -> Option<String> {
+    let Some(Assignment::Source { name }) = assignment else {
+        return None;
+    };
+    sources
+        .iter()
+        .find(|s| {
+            !s.is_monitor
+                && s.name.strip_prefix(name.as_str()).is_some_and(|rest| {
+                    rest.is_empty()
+                        || rest.strip_prefix('.').is_some_and(|n| n.parse::<u32>().is_ok())
+                })
+        })
+        .map(|s| s.description.clone())
+}
+
 /// Evaluate every setup check against the current server + config state.
 pub fn evaluate(config: &Config, manager: &AudioManager) -> Vec<SetupItem> {
     let mut items = Vec::new();
@@ -112,13 +131,17 @@ pub fn evaluate(config: &Config, manager: &AudioManager) -> Vec<SetupItem> {
     if let Some(src) = manager.wave_source()
         && let Some(mic) = mic_channel(config)
     {
-        let want = Assignment::Source {
-            name: src.name.clone(),
-        };
+        // Any connected microphone the user picked is fine; the Wave is only
+        // recommended while the channel has none (or its device is gone).
+        let chosen = chosen_mic(mic.assignment.as_ref(), &manager.sources());
         items.push(SetupItem {
             title: "Microphone Input",
-            subtitle: format!("Feed the “{}” channel from “{}”", mic.name, src.description),
-            ok: mic.assignment.as_ref() == Some(&want),
+            subtitle: format!(
+                "Feed the “{}” channel from “{}”",
+                mic.name,
+                chosen.as_deref().unwrap_or(&src.description)
+            ),
+            ok: chosen.is_some(),
             fix: SetupFix::MicAssignment {
                 channel_id: mic.id,
                 source: src.name,
@@ -366,4 +389,38 @@ fn rebuild(state: &Rc<DialogState>) {
     }
     state.fix_all.set_visible(any_bad);
     state.all_ok_label.set_visible(!any_bad);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn any_connected_microphone_is_accepted() {
+        let source = |name: &str, is_monitor| SourceEntry {
+            name: name.to_string(),
+            description: format!("{name} description"),
+            is_monitor,
+            volume: 100.0,
+            channels: 2,
+            index: 0,
+            card: None,
+        };
+        let sources = [source("wave", false), source("yeti", false), source("speakers", true)];
+        let from = |name: &str| Assignment::Source { name: name.to_string() };
+
+        assert_eq!(
+            chosen_mic(Some(&from("yeti")), &sources).as_deref(),
+            Some("yeti description")
+        );
+        assert!(chosen_mic(Some(&from("wave")), &sources).is_some());
+        let replugged = [source("yeti.2", false)];
+        assert!(chosen_mic(Some(&from("yeti")), &replugged).is_some());
+        assert!(chosen_mic(Some(&from("yeti")), &[source("yeti-x", false)]).is_none());
+        // Unplugged, not a microphone, or not a capture device at all.
+        assert!(chosen_mic(Some(&from("gone")), &sources).is_none());
+        assert!(chosen_mic(Some(&from("speakers")), &sources).is_none());
+        assert!(chosen_mic(Some(&Assignment::Virtual), &sources).is_none());
+        assert!(chosen_mic(None, &sources).is_none());
+    }
 }

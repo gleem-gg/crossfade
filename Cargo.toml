@@ -66,6 +66,8 @@ tempfile = "3"
 glib-build-tools = "0.22"
 # Embeds the Windows icon and version info (only used for Windows targets).
 embed-resource = "3.0.12"
+# Reads `cargo metadata` for the crates' licenses in the About dialog.
+serde_json = "1.0.150"
 
 # The updater's tests sign with SLH-DSA, which takes millions of hashes.
 [profile.dev.package.minisign]

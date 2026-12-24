@@ -148,7 +148,7 @@ fn read_dec(path: &Path) -> Option<u32> {
 
 /// A USB device's port names in sysfs ("3-1", "1-4.2"): everything that is
 /// neither a root hub ("usb3") nor an interface ("3-1:1.0").
-fn is_port_name(name: &str) -> bool {
+pub(super) fn is_port_name(name: &str) -> bool {
     !name.contains(':') && !name.starts_with("usb") && name.contains('-')
 }
 

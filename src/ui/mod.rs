@@ -1,3 +1,6 @@
+pub mod about;
+#[cfg(target_os = "linux")]
+pub mod blue_yeti;
 pub mod channel_settings;
 pub mod channel_strip;
 pub mod dbus;
@@ -8,7 +11,6 @@ pub mod midi;
 pub mod mix_dialog;
 pub mod mix_list;
 pub mod outputs;
-#[cfg(target_os = "linux")]
 pub mod preferences;
 pub mod setup;
 pub mod sidebar;
@@ -20,6 +22,8 @@ pub mod tray;
 #[cfg(target_os = "linux")]
 pub mod wave_watchdog;
 pub mod wave_xlr;
+#[cfg(target_os = "linux")]
+pub mod wave_xlr_controls;
 pub mod window;
 
 use std::cell::{Cell, RefCell};

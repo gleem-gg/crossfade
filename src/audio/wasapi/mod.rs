@@ -1134,5 +1134,6 @@ fn sink_entry(e: &Endpoint) -> SinkEntry {
         volume: e.volume,
         channels: e.channels,
         card: None,
+        hw_volume: true,
     }
 }

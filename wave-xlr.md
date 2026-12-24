@@ -115,6 +115,24 @@ on which control (source gain vs. sink volume) produced it. This
 confirms the two controls drive the ring through separate firmware
 curves, not a shared one.
 
+### Confirmed with the device's own levels
+
+Read from the settings block (see microphone-usb.md) while turning the dial to
+5, 10, 15, 20 and 25 lit LEDs (firmware 1.31):
+
+| LEDs lit | gain (dB) | headphones (dB) |
+|---------:|----------:|----------------:|
+|        5 |     14.25 |           -48.6 |
+|       10 |     29.25 |           -36.6 |
+|       15 |     44.25 |           -24.6 |
+|       20 |     59.25 |           -12.6 |
+|       25 |     75.00 |             0.0 |
+
+So both are linear: 3 dB of gain per LED, 2.4 dB of headphone level per LED,
+rounded. Crossfade uses these instead of the fits above. The ring only shows
+what the dial controls at the moment (block byte 14), and the dial turns the
+headphones to -128 dB at the bottom.
+
 ### Reverse the fits (percent → target LED count)
 
 Mic input (source):

@@ -196,7 +196,7 @@ fn handle(rc: &Rc<RefCell<Driver>>, action: Action) {
             let body = "It stopped passing audio. Restarting its firmware usually fixes \
                         this without unplugging it, and takes a few seconds. No settings \
                         on the device are changed.\n\nTo do this automatically in the \
-                        future, turn on “Restart Stuck Wave Automatically” in the main menu.";
+                        future, turn on “Restart Stuck Wave Automatically” in Preferences.";
             let dialog = alert(&target, body);
             dialog.add_responses(&[("close", "_Not Now"), ("restart", "_Restart Device")]);
             dialog.set_response_appearance("restart", adw::ResponseAppearance::Suggested);

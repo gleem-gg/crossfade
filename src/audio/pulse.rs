@@ -29,7 +29,7 @@ use libpulse_glib_binding as pulse_glib;
 use pulse::callbacks::ListResult;
 use pulse::context::subscribe::{Facility, InterestMaskSet};
 use pulse::context::{Context, FlagSet as CtxFlagSet, State as CtxState};
-use pulse::def::BufferAttr;
+use pulse::def::{BufferAttr, SinkFlagSet};
 use pulse::proplist::{properties, Proplist};
 use pulse::sample::{Format, Spec};
 use pulse::stream::{FlagSet as StreamFlagSet, PeekResult, State as StreamState, Stream};
@@ -1713,6 +1713,7 @@ impl PulseManager {
                                 / f64::from(Volume::NORMAL.0),
                             channels: s.volume.len(),
                             card: s.card,
+                            hw_volume: s.flags.contains(SinkFlagSet::HW_VOLUME_CTRL),
                         },
                     ));
                 }
