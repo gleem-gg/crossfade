@@ -82,8 +82,10 @@ Values are little-endian; levels are 1/256 dB, mixes 1/256 percent.
 | Gain lock | 28 (stored, not enforced) | 15 |
 | Low impedance | 33 | – |
 
-Firmware with another API version can answer another block length, which means
-another layout: don't write.
+The layout depends on the API version, bytes 0–1 (major, minor) of block
+`wValue 0x0A`. The Wave XLR column is API 1.3 to 1.6; 1.2 has 29 bytes and 1.7
+is split up differently, so don't write to those. The length answered says
+nothing: a Wave XLR returns as many bytes as it is asked for.
 
 ### Protocol B
 

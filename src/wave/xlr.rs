@@ -33,6 +33,8 @@ const REQUEST_TYPE_WRITE: u8 = 0x21;
 const REQUEST_READ: u8 = 0x85;
 const REQUEST_WRITE: u8 = 0x05;
 const BLOCK_CONFIG: u16 = 0;
+/// Starts with the API version (major, minor), which decides the layout.
+const BLOCK_VERSION: u16 = 0x0a;
 /// Entity 0x33, addressed through `INTERFACE`.
 const INDEX: u16 = 0x3300 | INTERFACE as u16;
 const TIMEOUT_MS: u32 = 500;
@@ -46,6 +48,14 @@ const OFF_MIX: usize = 12;
 const OFF_LOW_IMPEDANCE: usize = 33;
 
 type Block = [u8; BLOCK_LEN];
+
+/// Does this API version use the layout above? Known tables: 1.2 (29 bytes),
+/// 1.3 and 1.4 (34 bytes, this one), 1.7 (split up differently). Wave Link
+/// takes the newest table not above the device's version, so 1.5 and 1.6
+/// count as 1.4.
+fn known_api(major: u8, minor: u8) -> bool {
+    major == 1 && (3..=6).contains(&minor)
+}
 
 /// How often an open session picks up changes made on the device.
 const POLL: Duration = Duration::from_millis(500);
@@ -94,24 +104,41 @@ fn patch(b: &mut Block, change: Change) {
 
 /// The two transfers this module needs, so it can be tested without a device.
 trait Transport {
-    /// Read the settings block into `buf`; returns the length answered.
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+    /// Read the start of `block` into `buf`; returns the length answered.
+    fn read(&mut self, block: u16, buf: &mut [u8]) -> io::Result<usize>;
     fn write(&mut self, block: &Block) -> io::Result<()>;
 }
 
-/// Read the block. Firmware that answers another length has another layout.
-fn read_block(t: &mut impl Transport) -> io::Result<Block> {
-    // One byte more than expected, so a longer block doesn't pass as ours.
-    let mut buf = [0u8; BLOCK_LEN + 1];
-    let n = t.read(&mut buf)?;
-    if n != BLOCK_LEN {
+fn read_full(t: &mut impl Transport, block: u16, buf: &mut [u8]) -> io::Result<()> {
+    let n = t.read(block, buf)?;
+    if n != buf.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("unexpected settings block of {n} bytes"),
+            format!("short answer of {n} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+/// The device's API version. The block's length can't stand in for it: the
+/// firmware answers as many bytes as it is asked for.
+fn read_api(t: &mut impl Transport) -> io::Result<(u8, u8)> {
+    let mut v = [0u8; 2];
+    read_full(t, BLOCK_VERSION, &mut v)?;
+    Ok((v[0], v[1]))
+}
+
+/// Read the settings block, if the firmware uses the known layout.
+fn read_block(t: &mut impl Transport) -> io::Result<Block> {
+    let (major, minor) = read_api(t)?;
+    if !known_api(major, minor) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("its firmware uses an unknown version ({major}.{minor})"),
         ));
     }
     let mut block = [0u8; BLOCK_LEN];
-    block.copy_from_slice(&buf[..BLOCK_LEN]);
+    read_full(t, BLOCK_CONFIG, &mut block)?;
     Ok(block)
 }
 
@@ -168,11 +195,17 @@ impl Device {
         Ok(Self(file))
     }
 
-    fn control(&self, request_type: u8, request: u8, data: &mut [u8]) -> io::Result<usize> {
+    fn control(
+        &self,
+        request_type: u8,
+        request: u8,
+        block: u16,
+        data: &mut [u8],
+    ) -> io::Result<usize> {
         let mut req = CtrlTransfer {
             request_type,
             request,
-            value: BLOCK_CONFIG,
+            value: block,
             index: INDEX,
             length: data.len() as u16,
             timeout: TIMEOUT_MS,
@@ -183,13 +216,13 @@ impl Device {
 }
 
 impl Transport for Device {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.control(REQUEST_TYPE_READ, REQUEST_READ, buf)
+    fn read(&mut self, block: u16, buf: &mut [u8]) -> io::Result<usize> {
+        self.control(REQUEST_TYPE_READ, REQUEST_READ, block, buf)
     }
 
     fn write(&mut self, block: &Block) -> io::Result<()> {
         let mut data = *block;
-        let n = self.control(REQUEST_TYPE_WRITE, REQUEST_WRITE, &mut data)?;
+        let n = self.control(REQUEST_TYPE_WRITE, REQUEST_WRITE, BLOCK_CONFIG, &mut data)?;
         if n != BLOCK_LEN {
             return Err(io::Error::new(io::ErrorKind::WriteZero, "short write"));
         }
@@ -285,22 +318,25 @@ mod tests {
     use super::*;
 
     struct Fake {
+        api: [u8; 2],
+        /// Bytes answered at most, for a device that cuts a reply short.
+        limit: usize,
         block: Vec<u8>,
         writes: Vec<Block>,
     }
 
     impl Fake {
         /// Every byte distinct, so a lost one shows.
-        fn new(len: usize) -> Self {
-            let mut block: Vec<u8> = (0..len).map(|i| 0x80 + i as u8).collect();
+        fn new() -> Self {
+            let mut block: Vec<u8> = (0..BLOCK_LEN).map(|i| 0x80 + i as u8).collect();
             for off in [OFF_MUTE, OFF_CLIPGUARD, OFF_PHANTOM, OFF_LOW_IMPEDANCE] {
-                if let Some(b) = block.get_mut(off) {
-                    *b = 0;
-                }
+                block[off] = 0;
             }
             block[OFF_MIX] = 0;
             block[OFF_MIX + 1] = 0;
             Self {
+                api: [1, 4],
+                limit: usize::MAX,
                 block,
                 writes: Vec::new(),
             }
@@ -308,10 +344,17 @@ mod tests {
     }
 
     impl Transport for Fake {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let n = buf.len().min(self.block.len());
-            buf[..n].copy_from_slice(&self.block[..n]);
-            Ok(n)
+        /// Like the real one, answers any length asked for.
+        fn read(&mut self, block: u16, buf: &mut [u8]) -> io::Result<usize> {
+            let data: &[u8] = match block {
+                BLOCK_CONFIG => &self.block,
+                BLOCK_VERSION => &self.api,
+                other => panic!("read of block {other:#x}"),
+            };
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = data.get(i).copied().unwrap_or(0);
+            }
+            Ok(buf.len().min(self.limit))
         }
 
         fn write(&mut self, block: &Block) -> io::Result<()> {
@@ -331,7 +374,7 @@ mod tests {
             (Change::LowImpedance(true), &[(33, 1)]),
         ];
         for (change, bytes) in cases {
-            let mut dev = Fake::new(BLOCK_LEN);
+            let mut dev = Fake::new();
             let mut want = dev.block.clone();
             for (off, value) in bytes {
                 want[*off] = *value;
@@ -344,7 +387,7 @@ mod tests {
 
     #[test]
     fn reports_what_the_device_holds() {
-        let mut dev = Fake::new(BLOCK_LEN);
+        let mut dev = Fake::new();
         let s = exchange(&mut dev, &[Change::MicMix(140.0), Change::Clipguard(true)]).unwrap();
         assert_eq!(
             s,
@@ -360,18 +403,23 @@ mod tests {
 
     #[test]
     fn polling_and_repeated_values_never_write() {
-        let mut dev = Fake::new(BLOCK_LEN);
+        let mut dev = Fake::new();
         exchange(&mut dev, &[]).unwrap();
         exchange(&mut dev, &[Change::Phantom(false)]).unwrap();
         assert!(dev.writes.is_empty());
     }
 
     #[test]
-    fn a_block_of_another_length_is_never_written() {
-        // 29 bytes: old firmware. 64: the XLR Dock.
-        for len in [16, 29, 64] {
-            let mut dev = Fake::new(len);
-            assert!(exchange(&mut dev, &[Change::Muted(true)]).is_err());
+    fn unknown_layouts_and_short_answers_are_never_written() {
+        for (api, limit) in [
+            ([1, 2], usize::MAX),
+            ([1, 7], usize::MAX),
+            ([5, 3], usize::MAX),
+            ([1, 4], 16),
+            ([1, 4], 0),
+        ] {
+            let mut dev = Fake { api, limit, ..Fake::new() };
+            assert!(exchange(&mut dev, &[Change::Muted(true)]).is_err(), "{api:?}");
             assert!(dev.writes.is_empty());
         }
     }
@@ -413,7 +461,7 @@ mod tests {
         assert_eq!(session.poll(), None);
 
         let worker = std::thread::spawn(move || {
-            let mut dev = Fake::new(BLOCK_LEN);
+            let mut dev = Fake::new();
             run(&change_rx, &update_tx, Duration::from_millis(1), |c| {
                 exchange(&mut dev, c)
             });
@@ -436,7 +484,70 @@ mod tests {
     #[test]
     #[ignore = "needs a Wave XLR"]
     fn reads_a_real_wave_xlr() {
-        let settings = exchange(&mut Device::open().unwrap(), &[]).unwrap();
-        println!("{settings:?}");
+        let mut dev = Device::open().unwrap();
+        println!("API version: {:?}", read_api(&mut dev).unwrap());
+        println!("{:02x?}", read_block(&mut dev).unwrap());
+        println!("{:?}", exchange(&mut dev, &[]).unwrap());
+    }
+
+    /// Changes every setting of a connected Wave XLR except phantom power
+    /// (it can damage what is plugged in) and puts the old ones back. Mutes
+    /// the microphone for a moment. Only run it on your own device:
+    /// `cargo test writes_a_real_wave_xlr -- --ignored --nocapture`
+    #[test]
+    #[ignore = "changes the settings of a real Wave XLR"]
+    fn writes_a_real_wave_xlr() {
+        const SETTLE: Duration = Duration::from_millis(400);
+        let mut dev = Device::open().unwrap();
+        let before = read_block(&mut dev).unwrap();
+        let old = decode(&before);
+        let changes = [
+            Change::Clipguard(!old.clipguard),
+            Change::MicMix(50.0),
+            Change::MicMix(37.0),
+            Change::MicMix(100.0),
+            Change::LowImpedance(!old.low_impedance),
+            Change::Muted(!old.muted),
+        ];
+        // Failures are collected, so the settings are always put back.
+        let mut failures = Vec::new();
+        for change in changes {
+            let mut want = before;
+            patch(&mut want, change);
+            let result = exchange(&mut dev, &[change]).and_then(|_| {
+                std::thread::sleep(SETTLE);
+                read_block(&mut dev)
+            });
+            match result {
+                Ok(got) if got == want => println!("{change:?}: ok"),
+                Ok(got) => failures.push(format!("{change:?}: {got:02x?}, want {want:02x?}")),
+                Err(e) => failures.push(format!("{change:?}: {e}")),
+            }
+            if let Err(e) = dev.write(&before) {
+                failures.push(format!("restoring after {change:?}: {e}"));
+            }
+            std::thread::sleep(SETTLE);
+        }
+        let after = read_block(&mut dev).unwrap();
+        println!("restored: {}", after == before);
+        assert!(failures.is_empty(), "{failures:#?}");
+        assert_eq!(after, before);
+
+        // The same through the worker the dialog uses.
+        drop(dev);
+        let mut session = Session::start();
+        for on in [!old.clipguard, old.clipguard] {
+            session.set(Change::Clipguard(on));
+            let start = std::time::Instant::now();
+            let got = loop {
+                if let Some(r) = session.poll() {
+                    break r.unwrap();
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "no answer");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            println!("session clipguard {on}: {:?} after {:?}", got.clipguard, start.elapsed());
+            assert_eq!(got.clipguard, on);
+        }
     }
 }
