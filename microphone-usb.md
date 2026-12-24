@@ -21,6 +21,10 @@ Wave XLR's settings (`src/wave/xlr.rs`); the rest is reference.
 - The classic Yeti's HID interface has no output or feature reports, so its
   polar pattern can't be set. The feature report layout in blueyeti-linux's
   README is unverified and can't apply to `0ab7`.
+- The mute button of `0ab7` can be neither read nor set: pressing it changes no
+  mixer element and sends no HID report. It mutes before the USB audio chip,
+  leaving a faint noise. The chip's own mute ("Mic Capture Switch") gives
+  digital silence and doesn't change the button's light.
 - `0ab7` has a Realtek extension unit (`0x19`) in its capture path. On firmware
   0.20 a request to it resets the microphone (blue-yeti-autoreset). Leave it
   and ALSA's "Extension Unit Switch" alone.

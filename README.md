@@ -102,9 +102,9 @@ every channel's level in every mix at once.
   (silent microphone, frozen clock) is detected and restarted without
   replugging — automatically, or after asking, as set in *Preferences*.
 - **Blue Yeti controls** (Linux; *Blue Yeti…* in the main menu): gain,
-  hardware mute, headphone volume and the sidetone — hearing yourself in the
-  mic's headphone jack — which is applied again whenever the mic is
-  connected. The polar pattern stays on the mic itself.
+  mute, headphone volume and the sidetone — hearing yourself in the mic's
+  headphone jack — which is applied again whenever the mic is connected. The
+  polar pattern and the mute button with its light stay on the mic itself.
 - **Wave XLR controls** (Linux; *Wave XLR…* in the main menu, original
   `0fd9:007d` model): mute, Clipguard, the headphone jack's mic/computer mix,
   low impedance mode and 48V phantom power, set on the device itself.

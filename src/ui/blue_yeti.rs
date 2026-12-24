@@ -1,4 +1,4 @@
-//! Blue Yeti settings: gain, hardware mute, sidetone and headphone volume
+//! Blue Yeti settings: gain, mute, sidetone and headphone volume
 //! (see `crate::yeti`). The sidetone is stored and re-applied whenever the
 //! mic appears; the audio server remembers the two volumes by itself.
 
@@ -145,7 +145,7 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: YetiDeps) {
     let mute_row = state.muted.map(|muted| {
         let row = adw::SwitchRow::builder()
             .title("Mute")
-            .subtitle("Mutes the microphone itself, for every mix and app")
+            .subtitle("For every mix and app. The mic’s own mute button is separate.")
             .active(muted)
             .build();
         let (controls, syncing) = (controls.clone(), syncing.clone());
@@ -232,7 +232,7 @@ pub fn open(parent: &impl IsA<gtk::Widget>, deps: YetiDeps) {
         .build();
     toolbar.set_content(Some(&scroller));
 
-    // Follow the mic's own buttons while the dialog is open.
+    // Follow changes made elsewhere while the dialog is open.
     let poll = {
         let toolbar = toolbar.downgrade();
         glib::timeout_add_local(POLL, move || {

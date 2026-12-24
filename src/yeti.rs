@@ -1,6 +1,11 @@
 //! Blue Yeti microphones (Linux): finding one and driving the controls only
 //! its ALSA mixer has — the sidetone (the mic's own zero-latency loopback to
-//! its headphone jack) and the hardware mute.
+//! its headphone jack) and the mute of its USB audio chip.
+//!
+//! That is not the mute button on the mic (checked on a `046d:0ab7`): the
+//! button and its light are a second mute before the chip. Pressing it changes
+//! no mixer element and sends no HID report, so it can't be read or set. Both
+//! have to be off for sound to get through.
 //!
 //! Gain and headphone volume are ordinary device volumes, so those go through
 //! the audio server, which also remembers them. The classic Yeti's polar
@@ -204,6 +209,7 @@ impl Controls {
         }
     }
 
+    /// The USB audio chip's mute, not the button on the mic.
     pub fn set_muted(&self, muted: bool) -> alsa::Result<()> {
         match self.capture().filter(|e| e.has_capture_switch()) {
             Some(e) => e.set_capture_switch_all(i32::from(!muted)),
