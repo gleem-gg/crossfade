@@ -51,6 +51,8 @@ const OFF_PHANTOM: usize = 6;
 const OFF_HEADPHONES: usize = 9;
 /// Percent of microphone in the headphones, little-endian, 1/256 steps.
 const OFF_MIX: usize = 12;
+/// What the dial controls and the LED ring shows.
+const OFF_DIAL: usize = 14;
 const OFF_LOW_IMPEDANCE: usize = 33;
 
 type Block = [u8; BLOCK_LEN];
@@ -69,11 +71,22 @@ pub const MIN_HEADPHONE_DB: f64 = -60.0;
 /// How often an open session picks up changes made on the device.
 const POLL: Duration = Duration::from_millis(500);
 
+/// What the dial controls; pressing it goes through them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dial {
+    Gain,
+    Headphones,
+    /// The headphones' mic/computer mix, or something unknown.
+    Other,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
+    pub dial: Dial,
     /// Microphone gain, 0 to `MAX_GAIN_DB`.
     pub gain_db: f64,
-    /// Level of the headphone jack, `MIN_HEADPHONE_DB` to 0.
+    /// Level of the headphone jack, `MIN_HEADPHONE_DB` to 0; -128 when the
+    /// dial is turned all the way down.
     pub headphone_db: f64,
     pub muted: bool,
     pub clipguard: bool,
@@ -103,14 +116,22 @@ fn decode(b: &Block) -> Settings {
         phantom: b[OFF_PHANTOM] != 0,
         mic_mix: f64::from(u16::from_le_bytes([b[OFF_MIX], b[OFF_MIX + 1]])) / 256.0,
         low_impedance: b[OFF_LOW_IMPEDANCE] != 0,
+        dial: match b[OFF_DIAL] {
+            1 => Dial::Gain,
+            2 => Dial::Headphones,
+            _ => Dial::Other,
+        },
     }
 }
 
 fn patch(b: &mut Block, change: Change) {
     match change {
         Change::HeadphoneDb(db) => {
-            // The device's own steps are 0.5 dB.
-            let raw = ((db.clamp(MIN_HEADPHONE_DB, 0.0) * 2.0).round() * 128.0) as i16;
+            // In the driver's steps of 0.5 dB; the bottom is off, as on the dial.
+            let raw = match db {
+                db if db <= MIN_HEADPHONE_DB => i16::MIN,
+                db => ((db.min(0.0) * 2.0).round() * 128.0) as i16,
+            };
             b[OFF_HEADPHONES..OFF_HEADPHONES + 2].copy_from_slice(&raw.to_le_bytes());
         }
         Change::Muted(on) => b[OFF_MUTE] = on.into(),
@@ -422,6 +443,7 @@ mod tests {
     #[test]
     fn reports_what_the_device_holds() {
         let mut dev = Fake::new();
+        dev.block[OFF_DIAL] = 1;
         dev.block[..2].copy_from_slice(&[0x80, 0x37]);
         let changes = [
             Change::MicMix(140.0),
@@ -432,8 +454,9 @@ mod tests {
         assert_eq!(
             s,
             Settings {
+                dial: Dial::Gain,
                 gain_db: 55.5,
-                headphone_db: -60.0,
+                headphone_db: -128.0,
                 muted: false,
                 clipguard: true,
                 phantom: false,
@@ -492,6 +515,7 @@ mod tests {
             sent: 0,
         };
         let state = |muted| Settings {
+            dial: Dial::Gain,
             gain_db: 0.0,
             headphone_db: 0.0,
             muted,

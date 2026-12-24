@@ -67,7 +67,10 @@ pub fn group(
         .build();
     let mix = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 1.0);
     mix.set_draw_value(false);
-    mix.set_width_request(200);
+    // A balance, not a level: no filled part.
+    mix.set_has_origin(false);
+    // With its icons as wide as the volume sliders.
+    mix.set_width_request(156);
     mix.set_valign(gtk::Align::Center);
     mix.update_property(&[gtk::accessible::Property::Label("Headphone Mix")]);
     {
@@ -81,7 +84,16 @@ pub fn group(
             }
         });
     }
-    mix_row.add_suffix(&mix);
+    let side = |icon: &str, tooltip: &str| {
+        let image = gtk::Image::from_icon_name(icon);
+        image.set_tooltip_text(Some(tooltip));
+        image
+    };
+    let mix_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    mix_box.append(&side("computer-symbolic", "Computer"));
+    mix_box.append(&mix);
+    mix_box.append(&side("audio-input-microphone-symbolic", "Microphone"));
+    mix_row.add_suffix(&mix_box);
     group.add(&mix_row);
 
     let phantom = adw::SwitchRow::builder()
