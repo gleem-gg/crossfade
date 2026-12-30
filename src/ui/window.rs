@@ -323,7 +323,7 @@ pub fn build(application: &adw::Application) -> adw::ApplicationWindow {
         .sidebar(&mix_sidebar)
         .content(&toolbar)
         .show_sidebar(false)
-        .min_sidebar_width(260.0)
+        .min_sidebar_width(240.0)
         .max_sidebar_width(300.0)
         .build();
     let mix_sidebar_toggle = gtk::ToggleButton::builder()

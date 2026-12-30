@@ -329,14 +329,14 @@ impl MixHeader {
         let titles = gtk::Box::new(gtk::Orientation::Vertical, 2);
         titles.set_valign(gtk::Align::Center);
         titles.set_hexpand(true);
-        titles.set_width_request(200);
+        titles.set_width_request(110);
         titles.append(&title);
         titles.append(&subtitle);
 
         let level = bus_meter();
         let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
         scale.set_draw_value(false);
-        scale.set_size_request(180, -1);
+        scale.set_size_request(110, -1);
         let meters = gtk::Box::new(gtk::Orientation::Vertical, 4);
         meters.set_hexpand(true);
         meters.set_valign(gtk::Align::Center);
@@ -349,7 +349,7 @@ impl MixHeader {
         let mute = mute_button("audio-volume-muted-symbolic", "Mute the mix");
         let master = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         master.set_hexpand(true);
-        master.set_width_request(300);
+        master.set_width_request(230);
         master.append(&master_label);
         master.append(&meters);
         master.append(&value);

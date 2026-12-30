@@ -37,8 +37,10 @@ const CSS: &str = r#"
     padding: 12px;
     min-width: 128px;
 }
+/* Short enough for Simple view to fit a 700 px high window; the faders grow
+   with the window. */
 .channel-strip scale.fader {
-    min-height: 200px;
+    min-height: 80px;
 }
 /* The channel color button: a slim chip, not a full-height button. */
 .channel-strip .color-chip {
