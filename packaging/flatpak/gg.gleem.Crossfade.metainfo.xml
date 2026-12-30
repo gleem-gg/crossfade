@@ -10,6 +10,11 @@
     <name>Anikeen</name>
   </developer>
 
+  <branding>
+    <color type="primary" scheme_preference="light">#cfe3ff</color>
+    <color type="primary" scheme_preference="dark">#0c2550</color>
+  </branding>
+
   <description>
     <p>
       Crossfade is a virtual audio mixer for PipeWire that gives every input channel one
