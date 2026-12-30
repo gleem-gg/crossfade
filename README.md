@@ -126,7 +126,7 @@ every channel's level in every mix at once.
 - **GTK 4.18+** and **libadwaita 1.8+**.
 - WirePlumber (or another PipeWire session manager).
 
-Optional, for effects:
+Optional, for effects (not available in the [Flatpak](#flatpak-flathub)):
 
 - **LV2 chains** need PipeWire's filter-chain LV2 support and the lilv
   library — on Fedora: `sudo dnf install pipewire-module-filter-chain-lv2
@@ -148,6 +148,39 @@ Optional, for effects:
 sudo dnf copr enable gleem/crossfade
 sudo dnf install gleem-crossfade
 ```
+
+### Bazzite, Bluefin, Silverblue and other Fedora Atomic desktops
+
+If you don't need effects, use the [Flatpak](#flatpak-flathub). Effects need
+the COPR package, layered together with LV2 support and the LSP plugins:
+
+```sh
+flatpak uninstall gg.gleem.Crossfade   # if you have the Flatpak
+sudo curl -fLo /etc/yum.repos.d/gleem-crossfade.repo "https://copr.fedorainfracloud.org/coprs/gleem/crossfade/repo/fedora-$(rpm -E %fedora)/gleem-crossfade-fedora-$(rpm -E %fedora).repo"
+rpm-ostree install gleem-crossfade pipewire-module-filter-chain-lv2 lilv lsp-plugins-lv2
+systemctl reboot
+```
+
+Add `Carla` to the `rpm-ostree` command only if you want VST plugins; it pulls
+in about 100 more packages.
+
+Layered packages make system updates slower and can hold them back: the LV2
+module, for one, must match the installed PipeWire version exactly. Read
+[Bazzite's caveats](https://docs.bazzite.gg/Installing_and_Managing_Software/rpm-ostree/#major-caveats-using-rpm-ostree)
+first. To undo it, run the same command with `uninstall` instead of `install`,
+delete `/etc/yum.repos.d/gleem-crossfade.repo` and restart.
+
+### Flatpak (Flathub)
+
+```sh
+flatpak install flathub gg.gleem.Crossfade
+```
+
+This is also the version that app stores such as Bazaar install. **VST and LV2
+effects don't work in it**: the sandbox can't see lilv, Carla or PipeWire's LV2
+module on your system, whether they come from your distribution or from
+Homebrew, and the Flatpak doesn't include them yet. Use one of the other
+packages if you need effects.
 
 ### Arch Linux (AUR)
 

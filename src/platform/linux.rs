@@ -1,4 +1,4 @@
-//! Linux integration: XDG autostart.
+//! Linux integration: XDG autostart, Flatpak detection.
 
 use gtk::glib;
 
@@ -6,6 +6,12 @@ fn autostart_file() -> std::path::PathBuf {
     glib::user_config_dir()
         .join("autostart")
         .join(format!("{}.desktop", crate::APP_ID))
+}
+
+/// Whether the app runs in the Flatpak sandbox, where libraries installed on
+/// the host (lilv, Carla) are out of reach.
+pub fn in_flatpak() -> bool {
+    std::path::Path::new("/.flatpak-info").exists()
 }
 
 pub fn autostart_enabled() -> bool {
