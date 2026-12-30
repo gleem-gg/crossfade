@@ -1,5 +1,5 @@
 Name:           gleem-crossfade
-Version:        0.12.0
+Version:        0.13.0
 Release:        1%{?dist}
 Summary:        Multi-mix virtual audio mixer for PipeWire
 License:        Apache-2.0
@@ -77,6 +77,17 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/gg.gleem.Crossfade.de
 %{_datadir}/icons/hicolor/scalable/apps/gg.gleem.Crossfade.svg
 
 %changelog
+* Wed Dec 30 2026 René Preuß <hello@ghostzero.de> - 0.13.0-1
+- Blue Yeti dialog: gain, mute, sidetone and headphone volume
+- Wave XLR dialog: mute, Clipguard, headphone mix, low impedance mode and
+  48V phantom power, with sliders that show the device's real levels
+- Audio Setup accepts any connected microphone
+- An output mix whose device disconnects no longer goes silent while a
+  Crossfade device is the system default
+- Start at Login and Restart Stuck Wave Automatically are in Preferences
+- About dialog lists third-party licenses
+- New blue app icon, and the window fits in 1000x700
+
 * Thu Dec 17 2026 René Preuß <hello@ghostzero.de> - 0.12.0-1
 - New app icon
 - make uninstall refreshes the icon cache

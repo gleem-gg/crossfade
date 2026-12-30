@@ -75,6 +75,18 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.13.0" date="2026-12-30">
+      <url type="details">https://github.com/gleem-gg/crossfade/releases/tag/v0.13.0</url>
+      <description>
+        <ul>
+          <li>Blue Yeti controls for gain, mute, sidetone and headphone volume</li>
+          <li>More Wave XLR settings: mute, Clipguard, headphone mix, low impedance mode and 48V phantom power</li>
+          <li>Audio Setup accepts any connected microphone</li>
+          <li>Output mixes fall back to another device instead of going silent when theirs disconnects</li>
+          <li>New blue app icon, and a window that fits smaller screens</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.12.0" date="2026-12-17">
       <url type="details">https://github.com/gleem-gg/crossfade/releases/tag/v0.12.0</url>
       <description>
