@@ -46,15 +46,15 @@
 
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/gleem-gg/crossfade/v0.11.0/img.png</image>
+      <image>https://raw.githubusercontent.com/gleem-gg/crossfade/v0.13.0/img.png</image>
       <caption>The Simple view: one fader per mix on every channel</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/gleem-gg/crossfade/v0.11.0/img-advanced.png</image>
+      <image>https://raw.githubusercontent.com/gleem-gg/crossfade/v0.13.0/img-advanced.png</image>
       <caption>The Advanced view, focused on one mix</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/gleem-gg/crossfade/v0.11.0/img-matrix.png</image>
+      <image>https://raw.githubusercontent.com/gleem-gg/crossfade/v0.13.0/img-matrix.png</image>
       <caption>The matrix: every channel’s level in every mix</caption>
     </screenshot>
   </screenshots>
