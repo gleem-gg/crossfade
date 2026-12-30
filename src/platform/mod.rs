@@ -1,4 +1,5 @@
-//! Small OS integrations that differ per platform (launch at login).
+//! Small OS integrations that differ per platform (launch at login,
+//! sandbox detection).
 
 #[cfg(target_os = "linux")]
 mod linux;

@@ -25,13 +25,16 @@
       <li>A Simple view with one fader per mix, and an Advanced view that focuses on one mix or shows every level at once in a matrix</li>
       <li>Per-channel and master volume and mute for every mix, fader linking, and live stereo level meters</li>
       <li>Per-channel input gain, balance, mono/stereo mapping, phase invert and a lip-sync delay</li>
-      <li>VST2, VST3 and LV2 effects on any channel</li>
       <li>MIDI controller support with MIDI learn, binding profiles, fader pickup and LED feedback</li>
       <li>A D-Bus control API for scripts, hotkeys and stream-deck tools</li>
       <li>Self-healing routing that puts streams back when the session manager moves them</li>
     </ul>
     <p>
       Crossfade needs PipeWire with its PulseAudio server (pipewire-pulse).
+    </p>
+    <p>
+      VST2, VST3 and LV2 effects are not available in the Flatpak version. To use them,
+      install Crossfade as a regular package; the project page has instructions.
     </p>
   </description>
 

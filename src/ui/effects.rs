@@ -17,6 +17,17 @@ use crate::lv2;
 use crate::rack::{Latency, VstParamInfo, VstState};
 use crate::vst;
 
+/// Shown instead of the "install …" hints in the Flatpak, whose sandbox can't
+/// see lilv or Carla on the host. Pango markup, like every group description.
+#[cfg(target_os = "linux")]
+const FLATPAK_NO_LV2: &str = "LV2 effects are not available in the Flatpak version of \
+    Crossfade. <a href=\"https://github.com/gleem-gg/crossfade#installing\">Install the \
+    regular package</a> to use them.";
+#[cfg(target_os = "linux")]
+const FLATPAK_NO_VST: &str = "VST plugins are not available in the Flatpak version of \
+    Crossfade. <a href=\"https://github.com/gleem-gg/crossfade#installing\">Install the \
+    regular package</a> to use them.";
+
 /// Everything the dialog needs from the main window.
 pub struct EffectsDeps {
     pub config: Rc<RefCell<Config>>,
@@ -279,10 +290,12 @@ fn build_lv2_group(state: &Rc<DialogState>) -> adw::PreferencesGroup {
             ));
         }
     } else {
-        group.set_description(Some(
+        group.set_description(Some(if crate::platform::in_flatpak() {
+            FLATPAK_NO_LV2
+        } else {
             "LV2 support requires the lilv library, which could not be \
-             loaded. Install lilv to add effects here.",
-        ));
+             loaded. Install lilv to add effects here."
+        }));
     }
 
     group
@@ -659,8 +672,12 @@ fn build_vst_group(state: &Rc<DialogState>) -> adw::PreferencesGroup {
         group.add(&add_row);
     } else {
         #[cfg(target_os = "linux")]
-        let missing = "VST hosting requires Carla's engine and Python. Install the \
-                       “Carla” package to add VST plugins here.";
+        let missing = if crate::platform::in_flatpak() {
+            FLATPAK_NO_VST
+        } else {
+            "VST hosting requires Carla's engine and Python. Install the \
+             “Carla” package to add VST plugins here."
+        };
         #[cfg(windows)]
         let missing = "The plugin host (crossfade-vsthost.exe) is missing from this \
                        installation. Reinstall Crossfade to add VST plugins here.";
