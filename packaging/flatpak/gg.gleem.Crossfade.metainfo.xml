@@ -5,10 +5,15 @@
   <project_license>Apache-2.0</project_license>
 
   <name>Gleem Crossfade</name>
-  <summary>Multi-mix audio mixer for streaming</summary>
+  <summary>Mix audio for your stream</summary>
   <developer id="gg.gleem">
     <name>Anikeen</name>
   </developer>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#cfe3ff</color>
+    <color type="primary" scheme_preference="dark">#0c2550</color>
+  </branding>
 
   <description>
     <p>
