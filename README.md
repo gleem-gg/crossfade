@@ -151,16 +151,24 @@ sudo dnf install gleem-crossfade
 
 ### Bazzite, Bluefin, Silverblue and other Fedora Atomic desktops
 
-Layer the COPR package, here together with everything effects need and the
-LSP plugins, then restart:
+If you don't need effects, use the [Flatpak](#flatpak-flathub). Effects need
+the COPR package, layered together with LV2 support and the LSP plugins:
 
 ```sh
+flatpak uninstall gg.gleem.Crossfade   # if you have the Flatpak
 sudo curl -fLo /etc/yum.repos.d/gleem-crossfade.repo "https://copr.fedorainfracloud.org/coprs/gleem/crossfade/repo/fedora-$(rpm -E %fedora)/gleem-crossfade-fedora-$(rpm -E %fedora).repo"
-rpm-ostree install gleem-crossfade pipewire-module-filter-chain-lv2 lilv Carla lsp-plugins-lv2
+rpm-ostree install gleem-crossfade pipewire-module-filter-chain-lv2 lilv lsp-plugins-lv2
 systemctl reboot
 ```
 
-If you don't need effects, the Flatpak is the simpler choice.
+Add `Carla` to the `rpm-ostree` command only if you want VST plugins; it pulls
+in about 100 more packages.
+
+Layered packages make system updates slower and can hold them back: the LV2
+module, for one, must match the installed PipeWire version exactly. Read
+[Bazzite's caveats](https://docs.bazzite.gg/Installing_and_Managing_Software/rpm-ostree/#major-caveats-using-rpm-ostree)
+first. To undo it, run the same command with `uninstall` instead of `install`,
+delete `/etc/yum.repos.d/gleem-crossfade.repo` and restart.
 
 ### Flatpak (Flathub)
 
