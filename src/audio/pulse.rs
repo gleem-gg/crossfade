@@ -56,6 +56,11 @@ const OUTPUT_HOLD: Duration = Duration::from_secs(8);
 /// frames, while one opened a few seconds later runs.
 const WAVE_SETTLE: Duration = Duration::from_secs(3);
 
+/// How long Bluetooth headphones must have been listed before an output mix
+/// plays on them. A stream attached the moment they connect can leave their
+/// sink running but silent for every app until it is attached again (#64).
+const BLUETOOTH_SETTLE: Duration = Duration::from_secs(3);
+
 pub fn channel_sink_name(id: u64) -> String {
     format!("{OWN_PREFIX}Ch{id}")
 }
@@ -176,15 +181,50 @@ struct FallbackSink {
     priority: i32,
     /// The active port is known to have nothing plugged in.
     unplugged: bool,
+    bluetooth: bool,
+    /// When it was connected, plus BLUETOOTH_SETTLE for Bluetooth; `None`
+    /// if it was there from the start. In the future while settling.
+    usable_since: Option<Instant>,
 }
 
-/// The device to play on when the default sink is one of our own: the one
-/// WirePlumber ranks highest, preferring those not known to be unplugged.
-fn best_fallback(sinks: &[FallbackSink]) -> Option<&str> {
-    sinks
+impl FallbackSink {
+    fn settling(&self, now: Instant) -> bool {
+        self.usable_since.is_some_and(|t| t > now)
+    }
+
+    /// Carry `usable_since` over from the previous listing, or start it for
+    /// a device that was connected (or plugged in) since.
+    fn track(&mut self, previous: &[FallbackSink], now: Instant) {
+        self.usable_since = match previous.iter().find(|p| p.name == self.name) {
+            Some(p) if !p.unplugged || self.unplugged => p.usable_since,
+            _ if self.bluetooth => Some(now + BLUETOOTH_SETTLE),
+            _ => Some(now),
+        };
+    }
+}
+
+/// The device to play on when the default sink is one of our own. Devices
+/// not known to be unplugged come first, then Bluetooth (headphones are
+/// connected to be used), then WirePlumber's ranking. `current` is the
+/// device played on and since when: making a channel the system's output
+/// shouldn't move the sound elsewhere, so it is kept unless a better one was
+/// connected later or is Bluetooth.
+fn fallback_device<'a>(
+    sinks: &'a [FallbackSink],
+    current: Option<(&str, Instant)>,
+    now: Instant,
+) -> Option<&'a str> {
+    let best = sinks
         .iter()
-        .max_by_key(|s| (!s.unplugged, s.priority))
-        .map(|s| s.name.as_str())
+        .filter(|s| !s.settling(now))
+        .max_by_key(|s| (!s.unplugged, s.bluetooth, s.priority))?;
+    let kept = current.and_then(|(name, since)| {
+        let newer = best.usable_since.is_some_and(|t| t > since);
+        sinks
+            .iter()
+            .find(|s| s.name == name && !s.unplugged && !newer && s.bluetooth >= best.bluetooth)
+    });
+    Some(&kept.unwrap_or(best).name)
 }
 
 /// Addresses one managed loopback, for the fast post-load volume apply.
@@ -313,6 +353,9 @@ struct MixRuntime {
     /// plugged in while Crossfade runs); see output_held. Reset whenever
     /// the device loopback is (re)created.
     hold_since: Option<Instant>,
+    /// When the device loopback was last (re)created; `None` makes
+    /// output_target choose afresh instead of keeping the device.
+    out_since: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -325,8 +368,11 @@ struct Inner {
     config: Rc<RefCell<Config>>,
     owned_modules: HashSet<u32>,
     sinks: Vec<(u32, SinkEntry)>,
-    /// The listed sinks that belong to a sound device (see best_fallback).
+    /// The listed sinks that belong to a sound device (see fallback_device).
     fallback_sinks: Vec<FallbackSink>,
+    /// The listed sinks that play on into another one (loopbacks, filter
+    /// chains).
+    relay_sinks: HashSet<String>,
     sources: Vec<SourceEntry>,
     sink_inputs: HashMap<u32, SinkInputEntry>,
     source_outputs: HashMap<u32, SourceOutputEntry>,
@@ -597,6 +643,9 @@ impl PulseManager {
 
     /// Route a hardware-output mix to its configured (or the default) sink.
     pub fn setup_mix_output(&self, mix: MixId) {
+        if let Some(rt) = self.inner.borrow_mut().mixes.get_mut(&mix) {
+            rt.out_since = None;
+        }
         Self::setup_mix_output_inner(&self.inner, mix);
     }
 
@@ -1718,12 +1767,19 @@ impl PulseManager {
         let weak = Rc::downgrade(rc);
         let acc: Rc<RefCell<Vec<(u32, SinkEntry)>>> = Rc::default();
         let fallbacks: Rc<RefCell<Vec<FallbackSink>>> = Rc::default();
+        let relays: Rc<RefCell<HashSet<String>>> = Rc::default();
         let _ = intro.get_sink_info_list(move |res| match res {
             ListResult::Item(s) => {
                 if let Some(name) = s.name.as_ref() {
                     // Only sound devices have a device API; virtual sinks
                     // (ours, or another app's that may play into ours) don't.
-                    if !name.starts_with(OWN_PREFIX) && s.proplist.get_str("device.api").is_some() {
+                    let device_api = s.proplist.get_str("device.api");
+                    if s.proplist.get_str("node.link-group").is_some() {
+                        relays.borrow_mut().insert(name.to_string());
+                    }
+                    if !name.starts_with(OWN_PREFIX)
+                        && let Some(api) = device_api
+                    {
                         fallbacks.borrow_mut().push(FallbackSink {
                             name: name.to_string(),
                             priority: s
@@ -1735,6 +1791,8 @@ impl PulseManager {
                                 .active_port
                                 .as_ref()
                                 .is_some_and(|p| p.available == PortAvailable::No),
+                            bluetooth: api == "bluez5",
+                            usable_since: None,
                         });
                     }
                     acc.borrow_mut().push((
@@ -1759,10 +1817,34 @@ impl PulseManager {
                 let Some(rc) = weak.upgrade() else {
                     return;
                 };
-                {
+                let settling = {
                     let mut inner = rc.borrow_mut();
+                    let now = Instant::now();
+                    let mut fallbacks = fallbacks.take();
+                    // Nothing listed before: all of these were there first.
+                    if !inner.sinks.is_empty() {
+                        for s in &mut fallbacks {
+                            s.track(&inner.fallback_sinks, now);
+                        }
+                    }
+                    let settling = fallbacks
+                        .iter()
+                        .any(|s| s.usable_since == Some(now + BLUETOOTH_SETTLE));
                     inner.sinks = acc.take();
-                    inner.fallback_sinks = fallbacks.take();
+                    inner.fallback_sinks = fallbacks;
+                    inner.relay_sinks = relays.take();
+                    settling
+                };
+                if settling {
+                    let weak = Rc::downgrade(&rc);
+                    glib::timeout_add_local_once(
+                        BLUETOOTH_SETTLE + Duration::from_millis(50),
+                        move || {
+                            if let Some(rc) = weak.upgrade() {
+                                Self::schedule_refresh(&rc);
+                            }
+                        },
+                    );
                 }
                 Self::refresh_sources(&rc);
             }
@@ -1894,28 +1976,28 @@ impl PulseManager {
             if !inner.ready || inner.outputs_deferred {
                 Vec::new()
             } else {
-                let cfg = inner.config.borrow();
-                cfg.mixes
-                    .iter()
-                    .filter_map(|m| {
-                        if !m.is_output() {
-                            return None;
-                        }
-                        let rt = inner.mixes.get(&m.id)?;
-                        if rt.bus_module.is_none() || rt.out_pending {
-                            return None;
-                        }
-                        // Also re-run setup when the mix belongs on another
-                        // sink by now: its configured device appeared, or it
-                        // follows the system and the default (or the best
-                        // device in its place) changed. Only a listed sink
-                        // counts, as the default may name one already gone.
-                        let retarget = Self::output_target(&inner, m.id).is_some_and(|t| {
-                            t != rt.out.target && inner.sinks.iter().any(|(_, e)| e.name == t)
-                        });
-                        (rt.out.module.is_none() || retarget).then_some(m.id)
-                    })
-                    .collect()
+                let (due, settled): (Vec<MixId>, Vec<MixId>) = {
+                    let cfg = inner.config.borrow();
+                    cfg.mixes
+                        .iter()
+                        .filter(|m| {
+                            m.is_output()
+                                && inner
+                                    .mixes
+                                    .get(&m.id)
+                                    .is_some_and(|rt| rt.bus_module.is_some() && !rt.out_pending)
+                        })
+                        .map(|m| m.id)
+                        .partition(|&id| Self::output_due(&inner, id))
+                };
+                // A move that was held back may no longer be wanted; the
+                // next one gets its full OUTPUT_HOLD.
+                for id in settled {
+                    if let Some(rt) = inner.mixes.get_mut(&id) {
+                        rt.hold_since = None;
+                    }
+                }
+                due
             }
         };
         for mix in outputs {
@@ -1924,6 +2006,33 @@ impl PulseManager {
             }
         }
         Self::emit(rc, AudioEvent::DevicesChanged);
+    }
+
+    /// Whether a hardware-output mix's device loopback is missing or belongs
+    /// on another sink by now: its configured device appeared, or it follows
+    /// the system and the default (or the device in its place) changed.
+    fn output_due(inner: &Inner, mix: MixId) -> bool {
+        let Some(rt) = inner.mixes.get(&mix) else {
+            return false;
+        };
+        if rt.out.module.is_none() {
+            return true;
+        }
+        // The default may name a sink that is already gone.
+        let Some(target) = Self::output_target(inner, mix)
+            .filter(|t| *t != rt.out.target && inner.sinks.iter().any(|(_, e)| e.name == *t))
+        else {
+            return false;
+        };
+        // Don't follow the default onto a sink that plays on into another
+        // one: a catch-all channel would pick its stream up and feed the mix
+        // back into itself.
+        let cfg = inner.config.borrow();
+        let chosen = matches!(
+            cfg.mix(mix).map(|m| &m.kind),
+            Some(MixKind::Output { device: Some(d) }) if inner.sink_named(d).is_some()
+        );
+        chosen || !inner.relay_sinks.contains(&target) || cfg.catch_all_channel().is_none()
     }
 
     /// Hold a hardware-output mix's device loopback back while a capture
@@ -1965,22 +2074,36 @@ impl PulseManager {
 
     /// Sink a hardware-output mix plays on: its configured device when
     /// present, else the default sink. When that is one of our own (the
-    /// user made a channel the system's output), the best sound device
-    /// takes its place. `None` for a microphone mix.
+    /// user made a channel the system's output), a sound device takes its
+    /// place (see fallback_device). Bluetooth devices count as absent while
+    /// settling. `None` for a microphone mix.
     fn output_target(inner: &Inner, mix: MixId) -> Option<String> {
         let cfg = inner.config.borrow();
         let Some(MixKind::Output { device }) = cfg.mix(mix).map(|m| &m.kind) else {
             return None;
         };
+        let now = Instant::now();
+        let usable = |name: &&str| {
+            !inner
+                .fallback_sinks
+                .iter()
+                .any(|s| s.name == *name && s.settling(now))
+        };
         device
             .as_ref()
-            .and_then(|d| inner.sink_named(d).map(|e| e.name.clone()))
+            .and_then(|d| inner.sink_named(d).map(|e| e.name.as_str()))
+            .filter(usable)
             .or_else(|| match inner.default_sink.as_deref() {
                 Some(d) if d.starts_with(OWN_PREFIX) => {
-                    best_fallback(&inner.fallback_sinks).map(str::to_string)
+                    let current = inner
+                        .mixes
+                        .get(&mix)
+                        .and_then(|rt| Some((rt.out.target.as_str(), rt.out_since?)));
+                    fallback_device(&inner.fallback_sinks, current, now)
                 }
-                default => default.map(str::to_string),
+                default => default.filter(usable),
             })
+            .map(str::to_string)
     }
 
     /// Whether `sink` and `source` belong to the same sound card: by card
@@ -3140,6 +3263,7 @@ impl PulseManager {
             rt.out_generation += 1;
             rt.out_pending = false;
             rt.hold_since = None;
+            rt.out_since = Some(Instant::now());
             let old = rt.out.module.take();
             rt.out.sink_input = None;
             rt.out.source_output = None;
@@ -3418,22 +3542,70 @@ impl PulseManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{best_fallback, device_stem, resolve_device, FallbackSink};
+    use super::{device_stem, fallback_device, resolve_device, FallbackSink, BLUETOOTH_SETTLE};
+    use std::time::{Duration, Instant};
 
-    #[test]
-    fn best_fallback_prefers_plugged_in_then_priority() {
-        let sink = |name: &str, priority, unplugged| FallbackSink {
+    fn sink(name: &str, priority: i32, unplugged: bool) -> FallbackSink {
+        FallbackSink {
             name: name.to_string(),
             priority,
             unplugged,
-        };
+            bluetooth: name == "bluetooth",
+            usable_since: None,
+        }
+    }
+
+    #[test]
+    fn fallback_device_prefers_plugged_in_then_bluetooth_then_priority() {
+        let now = Instant::now();
         let mut sinks = vec![sink("hdmi", 696, false), sink("usb", 1109, true)];
-        assert_eq!(best_fallback(&sinks), Some("hdmi"));
+        assert_eq!(fallback_device(&sinks, None, now), Some("hdmi"));
         sinks.push(sink("analog", 1009, false));
-        assert_eq!(best_fallback(&sinks), Some("analog"));
+        assert_eq!(fallback_device(&sinks, None, now), Some("analog"));
+        sinks.push(sink("bluetooth", 1000, false));
+        assert_eq!(fallback_device(&sinks, None, now), Some("bluetooth"));
         // A device that says it's unplugged still beats silence.
-        assert_eq!(best_fallback(&[sink("usb", 1109, true)]), Some("usb"));
-        assert_eq!(best_fallback(&[]), None);
+        assert_eq!(fallback_device(&[sink("usb", 1109, true)], None, now), Some("usb"));
+        assert_eq!(fallback_device(&[], None, now), None);
+    }
+
+    #[test]
+    fn fallback_device_moves_only_to_a_better_device_connected_later() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(10);
+        let on_hdmi = Some(("hdmi", start));
+        let mut sinks = vec![sink("hdmi", 696, false), sink("usb", 1109, false)];
+        assert_eq!(fallback_device(&sinks, on_hdmi, later), Some("hdmi"));
+        sinks[1].usable_since = Some(start + Duration::from_secs(1));
+        assert_eq!(fallback_device(&sinks, on_hdmi, later), Some("usb"));
+        // Bluetooth wins even if it was connected first, but is kept itself.
+        sinks[1].usable_since = None;
+        sinks.push(sink("bluetooth", 600, false));
+        assert_eq!(fallback_device(&sinks, on_hdmi, later), Some("bluetooth"));
+        let on_bluetooth = Some(("bluetooth", start));
+        assert_eq!(fallback_device(&sinks, on_bluetooth, later), Some("bluetooth"));
+        sinks.pop();
+        // Gone or unplugged: nothing to keep.
+        sinks[0].unplugged = true;
+        assert_eq!(fallback_device(&sinks, on_hdmi, later), Some("usb"));
+        assert_eq!(fallback_device(&sinks, Some(("gone", start)), later), Some("usb"));
+    }
+
+    #[test]
+    fn bluetooth_settles_before_it_is_used() {
+        let now = Instant::now();
+        let usb = || sink("usb", 1109, false);
+        let on_usb = Some(("usb", now));
+        let mut headset = sink("bluetooth", 1010, false);
+        headset.track(&[usb()], now);
+        let listed = [usb(), headset];
+        assert_eq!(fallback_device(&listed, on_usb, now), Some("usb"));
+        // The next listing doesn't start the wait over.
+        let mut headset = sink("bluetooth", 1010, false);
+        headset.track(&listed, now + Duration::from_secs(2));
+        let listed = [usb(), headset];
+        let settled = now + BLUETOOTH_SETTLE;
+        assert_eq!(fallback_device(&listed, on_usb, settled), Some("bluetooth"));
     }
 
     #[test]
