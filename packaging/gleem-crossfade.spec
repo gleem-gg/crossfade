@@ -1,5 +1,5 @@
 Name:           gleem-crossfade
-Version:        0.13.0
+Version:        0.13.1
 Release:        1%{?dist}
 Summary:        Multi-mix virtual audio mixer for PipeWire
 License:        Apache-2.0
@@ -77,6 +77,14 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/gg.gleem.Crossfade.de
 %{_datadir}/icons/hicolor/scalable/apps/gg.gleem.Crossfade.svg
 
 %changelog
+* Fri Jan 01 2027 René Preuß <hello@ghostzero.de> - 0.13.1-1
+- An output mix on System Default follows the system's output instead of
+  staying on the device it started with
+- Connected Bluetooth headphones are used automatically while a Crossfade
+  device is the system default
+- Wait three seconds before playing to newly connected Bluetooth headphones,
+  which could stay silent otherwise
+
 * Wed Dec 30 2026 René Preuß <hello@ghostzero.de> - 0.13.0-1
 - Blue Yeti dialog: gain, mute, sidetone and headphone volume
 - Wave XLR dialog: mute, Clipguard, headphone mix, low impedance mode and
