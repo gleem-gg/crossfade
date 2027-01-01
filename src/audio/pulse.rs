@@ -1898,18 +1898,20 @@ impl PulseManager {
                 cfg.mixes
                     .iter()
                     .filter_map(|m| {
-                        let MixKind::Output { device } = &m.kind else {
+                        if !m.is_output() {
                             return None;
-                        };
+                        }
                         let rt = inner.mixes.get(&m.id)?;
                         if rt.bus_module.is_none() || rt.out_pending {
                             return None;
                         }
-                        // Also re-run setup when the configured device
-                        // appeared after the output fell back to another
-                        // sink.
-                        let retarget = device.as_ref().is_some_and(|d| {
-                            inner.sink_named(d).is_some_and(|e| e.name != rt.out.target)
+                        // Also re-run setup when the mix belongs on another
+                        // sink by now: its configured device appeared, or it
+                        // follows the system and the default (or the best
+                        // device in its place) changed. Only a listed sink
+                        // counts, as the default may name one already gone.
+                        let retarget = Self::output_target(&inner, m.id).is_some_and(|t| {
+                            t != rt.out.target && inner.sinks.iter().any(|(_, e)| e.name == t)
                         });
                         (rt.out.module.is_none() || retarget).then_some(m.id)
                     })
