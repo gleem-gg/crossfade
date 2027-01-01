@@ -75,6 +75,15 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.13.1" date="2027-01-01">
+      <url type="details">https://github.com/gleem-gg/crossfade/releases/tag/v0.13.1</url>
+      <description>
+        <ul>
+          <li>Mixes on System Default follow the system's output, including Bluetooth headphones and Sunshine</li>
+          <li>Newly connected Bluetooth headphones should no longer stay silent</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.13.0" date="2026-12-30">
       <url type="details">https://github.com/gleem-gg/crossfade/releases/tag/v0.13.0</url>
       <description>
